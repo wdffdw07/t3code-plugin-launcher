@@ -14,6 +14,7 @@ import { buildBundle } from "../host/host.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
 
 const { source, pluginNames } = buildBundle("web");
 
@@ -67,8 +68,8 @@ fs.writeFileSync(extOut, webGuardedSource, "utf8");
 const userscriptHeader = `// ==UserScript==
 // @name         T3 Code Plugin Launcher
 // @namespace    https://github.com/wdffdw07/t3code-plugin-launcher
-// @version      1.0.0
-// @description  Non-invasive plugin manager for T3 Code: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.
+// @version      ${pkg.version}
+// @description  Plugin manager for T3 Code: highlight-to-Side-Chat Ask button and frosted launch animation.
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @match        https://localhost:*/*

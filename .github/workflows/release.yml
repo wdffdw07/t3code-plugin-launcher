@@ -23,26 +23,120 @@ jobs:
           npm run build:web
           git diff --ignore-cr-at-eol --exit-code -- web/
 
-      - name: Run syntax, manifest & integrity checks
+      - name: Run syntax, manifest & version checks
         run: npm run check
 
-      - name: Compile Windows launcher (T3 Plugin Launcher.exe)
+      - name: Build single-file Windows installer & zero-Node launcher
         shell: pwsh
         run: |
-          & ./launcher/build-launcher.ps1
+          & ./installer/build-installer.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 failed" }
           if (-not (Test-Path "./T3 Plugin Launcher.exe")) { throw "T3 Plugin Launcher.exe was not built" }
+          if (-not (Test-Path "./dist/T3-Plugin-Launcher-Setup.exe")) { throw "T3-Plugin-Launcher-Setup.exe was not built" }
+
+      - name: Smoke-test native .NET & Node CDP hosts (PID ownership, redirects, mixed targets, navigation)
+        run: node scripts/smoke-native-host.mjs "./T3 Plugin Launcher.exe"
+
+      - name: Smoke-test single-file installer (junction safety, retryable uninstall, registered Uninstall.exe)
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "./dist/T3-Plugin-Launcher-Setup.exe").Path
+          $tmpRoot = [System.IO.Path]::GetTempPath()
+
+          # 1. Ancestor junction path (`junction\child`) must be rejected
+          $juncTarget = Join-Path $tmpRoot ("t3pl-jtarget-" + [guid]::NewGuid().ToString("N"))
+          $juncLink = Join-Path $tmpRoot ("t3pl-jlink-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $juncTarget | Out-Null
+          cmd /c mklink /J "`"$juncLink`"" "`"$juncTarget`"" | Out-Null
+          if (-not (Test-Path $juncLink)) { throw "Failed to create test directory junction" }
+          $juncChild = Join-Path $juncLink "child"
+          $pJunc = Start-Process -FilePath $setup -ArgumentList @("--silent", "--no-register", "--dir", $juncChild) -Wait -PassThru
+          if ($pJunc.ExitCode -eq 0) { throw "Installer must reject ancestor directory junction" }
+          if (Test-Path (Join-Path $juncTarget "child")) { throw "Installer wrote through ancestor junction!" }
+          cmd /c rmdir "`"$juncLink`"" | Out-Null
+          Remove-Item $juncTarget -Recurse -Force
+
+          # 2. Fresh install into non-empty unrelated directory must be rejected
+          $sharedDir = Join-Path $tmpRoot ("t3pl-shared-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $sharedDir | Out-Null
+          Set-Content -Path (Join-Path $sharedDir "unrelated.txt") -Value "keep me" -Encoding UTF8
+          $pShared = Start-Process -FilePath $setup -ArgumentList @("--silent", "--no-register", "--dir", $sharedDir) -Wait -PassThru
+          if ($pShared.ExitCode -eq 0) { throw "Installer must reject non-empty unrelated directory" }
+          Remove-Item $sharedDir -Recurse -Force
+
+          # 3. Clean registered install + upgrade custom plugin preservation
+          $tmpDir = Join-Path $tmpRoot ("t3pl-ci-" + [guid]::NewGuid().ToString("N"))
+          $p1 = Start-Process -FilePath $setup -ArgumentList @("--silent", "--dir", $tmpDir) -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Silent registered install failed with exit code $($p1.ExitCode)" }
+
+          foreach ($rel in @("T3 Plugin Launcher.exe", "Uninstall.exe", ".t3-plugin-launcher-manifest.json", "runtime/manager.js", "plugins/side-ask.js", "plugins/launch-overlay.js", "assets/icon.png")) {
+            if (-not (Test-Path (Join-Path $tmpDir $rel))) { throw "Missing installed file: $rel" }
+          }
+
+          $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\T3CodePluginLauncher"
+          if (-not (Test-Path $regPath)) { throw "Uninstall registry key was not created" }
+
+          $customPlugin = Join-Path $tmpDir "plugins/user-custom-ci.js"
+          Set-Content -Path $customPlugin -Value "/* custom user plugin */" -Encoding UTF8
+          $p2 = Start-Process -FilePath $setup -ArgumentList @("--silent", "--dir", $tmpDir) -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Silent upgrade failed with exit code $($p2.ExitCode)" }
+          if (-not (Test-Path $customPlugin)) { throw "Custom plugin was lost during upgrade" }
+
+          # 4. Partial uninstall failure must keep manifest & registry so retry succeeds cleanly
+          $unrelated = Join-Path $tmpDir "my-notes.txt"
+          Set-Content -Path $unrelated -Value "do not delete" -Encoding UTF8
+          $installedUninstaller = Join-Path $tmpDir "Uninstall.exe"
+          $lockTarget = Join-Path $tmpDir "runtime/manager.js"
+          $fsLock = [System.IO.File]::Open($lockTarget, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+          try {
+            $pFail = Start-Process -FilePath $installedUninstaller -ArgumentList @("--uninstall", "--silent") -Wait -PassThru
+            if ($pFail.ExitCode -eq 0) { throw "Uninstall must fail when a managed file is locked" }
+            if (-not (Test-Path (Join-Path $tmpDir ".t3-plugin-launcher-manifest.json"))) { throw "Manifest was deleted despite partial uninstall failure" }
+            if (-not (Test-Path $regPath)) { throw "Registry key was deleted despite partial uninstall failure" }
+          } finally {
+            $fsLock.Dispose()
+          }
+
+          # Retry uninstall after releasing lock — must succeed and preserve unrelated file & custom plugin
+          $p3 = Start-Process -FilePath $installedUninstaller -ArgumentList @("--uninstall", "--silent") -Wait -PassThru
+          if ($p3.ExitCode -ne 0) { throw "Retry Uninstall.exe failed with exit code $($p3.ExitCode)" }
+          for ($i = 0; $i -lt 50; $i++) {
+            if (-not (Test-Path $installedUninstaller)) { break }
+            Start-Sleep -Milliseconds 200
+          }
+          if (Test-Path $installedUninstaller) { throw "Deferred helper failed to remove Uninstall.exe" }
+          if (Test-Path (Join-Path $tmpDir "T3 Plugin Launcher.exe")) { throw "Managed launcher exe remained after uninstall" }
+          if (Test-Path $regPath) { throw "Uninstall registry key remained after uninstall" }
+          if (-not (Test-Path $unrelated)) { throw "Uninstall deleted unrelated file!" }
+          if (-not (Test-Path $customPlugin)) { throw "Uninstall deleted custom user plugin!" }
+          Remove-Item $tmpDir -Recurse -Force
+
+          # 5. Clean install + registered Uninstall.exe on unmodified dir removes empty directory too
+          $cleanDir = Join-Path $tmpRoot ("t3pl-clean-" + [guid]::NewGuid().ToString("N"))
+          $p4 = Start-Process -FilePath $setup -ArgumentList @("--silent", "--dir", $cleanDir) -Wait -PassThru
+          if ($p4.ExitCode -ne 0) { throw "Second clean install failed" }
+          $cleanUninstaller = Join-Path $cleanDir "Uninstall.exe"
+          $p5 = Start-Process -FilePath $cleanUninstaller -ArgumentList @("--uninstall", "--silent") -Wait -PassThru
+          if ($p5.ExitCode -ne 0) { throw "Second registered uninstall failed" }
+          for ($i = 0; $i -lt 50; $i++) {
+            if (-not (Test-Path $cleanDir)) { break }
+            Start-Sleep -Milliseconds 200
+          }
+          if (Test-Path $cleanDir) { throw "Empty install directory was not removed by deferred Uninstall.exe helper" }
 
       - name: Package & smoke-test portable Windows zip
         shell: pwsh
         run: |
           $stage = "dist/t3code-plugin-launcher"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "T3 Plugin Launcher.exe", "LICENSE", "README.md", "package.json" $stage/
-          Copy-Item -Recurse runtime, plugins, host, assets, launcher, web, scripts, demo $stage/
+          Copy-Item -Recurse runtime, plugins, host, assets, launcher, installer, web, scripts, demo $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath dist/t3code-plugin-launcher-win-x64.zip -Force
 
           # Smoke-test the extracted portable archive
           $verifyDir = "dist/smoke-verify"
+          if (Test-Path $verifyDir) { Remove-Item $verifyDir -Recurse -Force }
           Expand-Archive -Path dist/t3code-plugin-launcher-win-x64.zip -DestinationPath $verifyDir -Force
           Push-Location $verifyDir
           npm run check
@@ -51,8 +145,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: t3code-plugin-launcher-win-x64
-          path: dist/t3code-plugin-launcher-win-x64.zip
+          name: t3code-plugin-launcher-release-assets
+          path: |
+            dist/T3-Plugin-Launcher-Setup.exe
+            dist/t3code-plugin-launcher-win-x64.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -63,12 +159,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: t3code-plugin-launcher-win-x64
+          name: t3code-plugin-launcher-release-assets
           path: dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/t3code-plugin-launcher-win-x64.zip
+          files: |
+            dist/T3-Plugin-Launcher-Setup.exe
+            dist/t3code-plugin-launcher-win-x64.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

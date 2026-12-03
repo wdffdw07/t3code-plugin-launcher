@@ -20,6 +20,7 @@ const jsFiles = [
   "host/host.mjs",
   "scripts/build-web.mjs",
   "scripts/check.mjs",
+  "scripts/smoke-native-host.mjs",
   "web/extension/bundle.js",
   "web/userscript/t3code-plugin-launcher.user.js",
   ...listPluginFiles().map((p) => path.join("plugins", p.name)),
@@ -33,11 +34,22 @@ for (const rel of jsFiles) {
   execFileSync(process.execPath, ["--check", full], { stdio: "inherit" });
 }
 
-// Validate JSON manifests
-JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+// Validate JSON manifests & version consistency across package.json, extension manifest, and Windows installer
+const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
 const manifest = JSON.parse(
   fs.readFileSync(path.join(rootDir, "web", "extension", "manifest.json"), "utf8")
 );
+if (manifest.version !== pkg.version) {
+  throw new Error(`Version mismatch: package.json (${pkg.version}) != web/extension/manifest.json (${manifest.version})`);
+}
+const setupCsPath = path.join(rootDir, "installer", "Setup.cs");
+if (fs.existsSync(setupCsPath)) {
+  const setupCs = fs.readFileSync(setupCsPath, "utf8");
+  const verMatch = /public const string AppVersion\s*=\s*"([^"]+)"/.exec(setupCs);
+  if (!verMatch || verMatch[1] !== pkg.version) {
+    throw new Error(`Version mismatch: package.json (${pkg.version}) != installer/Setup.cs (${verMatch ? verMatch[1] : "missing"})`);
+  }
+}
 
 /**
  * Validate Chrome/Edge MV3 match pattern grammar strictly:
@@ -84,6 +96,8 @@ const scanFiles = [
   "launcher/build-launcher.ps1",
   "launcher/start.ps1",
   "launcher/create-shortcut.ps1",
+  "installer/Setup.cs",
+  "installer/build-installer.ps1",
   "README.md",
 ];
 for (const rel of scanFiles) {

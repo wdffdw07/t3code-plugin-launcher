@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.WebSockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -200,6 +203,1040 @@ internal enum EndpointProbeResult
     PortConflict
 }
 
+internal enum ListenerOwnership
+{
+    NotListening,
+    OwnedByT3,
+    ForeignProcess
+}
+
+internal sealed class CdpTargetInfo
+{
+    public string Id;
+    public string Title;
+    public string Url;
+    public string WsUrl;
+}
+
+internal static class TcpListenerInspector
+{
+    private const int AF_INET = 2;
+    private const int TCP_TABLE_OWNER_PID_LISTENER = 3;
+    private const uint ERROR_INSUFFICIENT_BUFFER = 122;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MIB_TCPROW_OWNER_PID
+    {
+        public uint state;
+        public uint localAddr;
+        public uint localPort;
+        public uint remoteAddr;
+        public uint remotePort;
+        public uint owningPid;
+    }
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(
+        IntPtr pTcpTable,
+        ref int dwOutBufLen,
+        bool sort,
+        int ipVersion,
+        int tblClass,
+        uint reserved);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(
+        IntPtr hProcess,
+        int dwFlags,
+        StringBuilder lpExeName,
+        ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static List<int> GetListeningPidsOnIpv4Port(int port)
+    {
+        var loopbackPids = new List<int>();
+        var wildcardPids = new List<int>();
+
+        int bufferSize = 0;
+        uint ret = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if (ret != ERROR_INSUFFICIENT_BUFFER && ret != 0)
+        {
+            return loopbackPids;
+        }
+        if (bufferSize <= 0) return loopbackPids;
+
+        IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if (ret != 0) return loopbackPids;
+
+            int numEntries = Marshal.ReadInt32(buffer);
+            IntPtr rowPtr = new IntPtr(buffer.ToInt64() + 4);
+            int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+
+            for (int i = 0; i < numEntries; i++)
+            {
+                var row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                int localPort = ((int)(row.localPort & 0xFF) << 8) | (int)((row.localPort >> 8) & 0xFF);
+                if (localPort != port) continue;
+
+                var ip = new IPAddress(row.localAddr);
+                int pid = unchecked((int)row.owningPid);
+                if (IPAddress.IsLoopback(ip))
+                {
+                    if (!loopbackPids.Contains(pid)) loopbackPids.Add(pid);
+                }
+                else if (ip.Equals(IPAddress.Any))
+                {
+                    if (!wildcardPids.Contains(pid)) wildcardPids.Add(pid);
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+
+        // Exact 127.0.0.1 listener takes precedence over 0.0.0.0 wildcard bindings.
+        return loopbackPids.Count > 0 ? loopbackPids : wildcardPids;
+    }
+
+    public static string TryGetProcessImagePath(int pid)
+    {
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (handle != IntPtr.Zero)
+        {
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int len = sb.Capacity;
+                if (QueryFullProcessImageName(handle, 0, sb, ref len) && len > 0)
+                {
+                    return sb.ToString(0, len);
+                }
+            }
+            catch { }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        try
+        {
+            using (var p = Process.GetProcessById(pid))
+            {
+                return p.MainModule.FileName;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static ListenerOwnership CheckListenerOwnership(int port, string expectedExePath, int expectedPid)
+    {
+        var pids = GetListeningPidsOnIpv4Port(port);
+        if (pids.Count == 0) return ListenerOwnership.NotListening;
+
+        if (expectedPid > 0)
+        {
+            return pids.Contains(expectedPid)
+                ? ListenerOwnership.OwnedByT3
+                : ListenerOwnership.ForeignProcess;
+        }
+
+        string fullExpected = null;
+        if (!string.IsNullOrEmpty(expectedExePath))
+        {
+            try { fullExpected = System.IO.Path.GetFullPath(expectedExePath); } catch { }
+        }
+
+        foreach (int pid in pids)
+        {
+            var imagePath = TryGetProcessImagePath(pid);
+            if (string.IsNullOrEmpty(imagePath)) continue;
+
+            if (!string.IsNullOrEmpty(fullExpected))
+            {
+                try
+                {
+                    if (string.Equals(System.IO.Path.GetFullPath(imagePath), fullExpected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ListenerOwnership.OwnedByT3;
+                    }
+                }
+                catch { }
+            }
+            else
+            {
+                var fileName = System.IO.Path.GetFileName(imagePath);
+                if (string.Equals(fileName, "T3 Code (Beta).exe", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fileName, "T3 Code.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ListenerOwnership.OwnedByT3;
+                }
+            }
+        }
+
+        return ListenerOwnership.ForeignProcess;
+    }
+}
+
+internal static class TargetEligibility
+{
+    public static bool IsEligiblePageUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        Uri u;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+        var scheme = u.Scheme.ToLowerInvariant();
+        if (scheme == "file" || scheme == "app") return true;
+        if (scheme == "http" || scheme == "https")
+        {
+            return u.IsLoopback;
+        }
+        return false;
+    }
+
+    public static bool IsEligibleT3Target(string title, string url)
+    {
+        if (!IsEligiblePageUrl(url)) return false;
+
+        var safeTitle = title ?? "";
+        var safeUrl = url ?? "";
+
+        if (safeTitle.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        if (safeUrl.IndexOf("t3code", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+
+        return false;
+    }
+
+    public static string ComputePinnedOriginKey(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return "";
+        Uri u;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return "";
+        var scheme = u.Scheme.ToLowerInvariant();
+        if (scheme == "http" || scheme == "https")
+        {
+            if (!u.IsLoopback) return "";
+            // Match JS `location.origin` exact casing/format (`scheme://host` or `scheme://host:port`)
+            return scheme + "://" + (u.IsDefaultPort ? u.Host.ToLowerInvariant() : (u.Host.ToLowerInvariant() + ":" + u.Port));
+        }
+        if (scheme == "app")
+        {
+            return "app://" + u.Authority.ToLowerInvariant();
+        }
+        if (scheme == "file")
+        {
+            // Pin exact directory prefix of the local app bundle (e.g. file:///C:/.../t3code/)
+            var abs = u.AbsoluteUri;
+            int q = abs.IndexOfAny(new[] { '?', '#' });
+            if (q >= 0) abs = abs.Substring(0, q);
+            int slash = abs.LastIndexOf('/');
+            return slash >= 8 ? abs.Substring(0, slash + 1).ToLowerInvariant() : "file:///";
+        }
+        return "";
+    }
+
+    public static bool MatchesPinnedOrigin(string url, string pinnedOriginKey)
+    {
+        if (string.IsNullOrEmpty(pinnedOriginKey) || string.IsNullOrEmpty(url)) return false;
+        if (pinnedOriginKey.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            Uri u;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+            if (!string.Equals(u.Scheme, "file", StringComparison.OrdinalIgnoreCase)) return false;
+            return u.AbsoluteUri.StartsWith(pinnedOriginKey, StringComparison.OrdinalIgnoreCase);
+        }
+        return string.Equals(ComputePinnedOriginKey(url), pinnedOriginKey, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string WrapBundleWithPinnedOriginGuard(string rawBundle, string pinnedOriginKey)
+    {
+        var ser = new JavaScriptSerializer();
+        var sb = new StringBuilder(rawBundle.Length + 512);
+        sb.AppendLine("(() => {");
+        sb.AppendLine("  if (window.top !== window.self) return;");
+        sb.AppendLine("  const __pinnedOrigin = " + ser.Serialize(pinnedOriginKey) + ";");
+        if (pinnedOriginKey.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine("  if (String(location.protocol || '').toLowerCase() !== 'file:' || !String(location.href || '').toLowerCase().startsWith(__pinnedOrigin)) return;");
+        }
+        else if (pinnedOriginKey.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine("  if ((String(location.protocol || '').toLowerCase() + '//' + String(location.host || '').toLowerCase()) !== __pinnedOrigin) return;");
+        }
+        else
+        {
+            sb.AppendLine("  if (String(location.origin || '').toLowerCase() !== __pinnedOrigin) return;");
+        }
+        sb.AppendLine(rawBundle);
+        sb.AppendLine("})();");
+        return sb.ToString();
+    }
+
+    public static bool IsSafeLoopbackWsUrl(string wsUrl, int expectedPort)
+    {
+        Uri u;
+        if (!Uri.TryCreate(wsUrl, UriKind.Absolute, out u)) return false;
+        if (!string.Equals(u.Scheme, "ws", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.Equals(u.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(u.Host, "localhost", StringComparison.OrdinalIgnoreCase)) return false;
+        return u.Port == expectedPort;
+    }
+
+    public static string FetchLoopbackJson(string url, int timeoutMs)
+    {
+        Uri u;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out u) ||
+            !string.Equals(u.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(u.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Refusing non-loopback CDP HTTP request: " + url);
+        }
+
+        var req = (HttpWebRequest)WebRequest.Create(u);
+        req.Timeout = timeoutMs;
+        req.ReadWriteTimeout = timeoutMs;
+        req.AllowAutoRedirect = false;
+        req.Proxy = null;
+
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        {
+            int code = (int)resp.StatusCode;
+            if (code >= 300 && code < 400)
+            {
+                throw new InvalidOperationException("PORT_CONFLICT");
+            }
+            if (resp.StatusCode != HttpStatusCode.OK)
+            {
+                throw new InvalidOperationException("Unexpected HTTP status " + code);
+            }
+            using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return reader.ReadToEnd();
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Persistent per-target CDP WebSocket session built directly on Windows .NET ClientWebSocket.
+/// Zero Node.js or third-party runtime dependency on Windows.
+/// </summary>
+internal sealed class NativeTargetSession : IDisposable
+{
+    private readonly CdpTargetInfo _target;
+    private readonly Action<string> _onClosed;
+    private readonly Action<string, string, string> _onMainFrameNavigated;
+    private readonly ClientWebSocket _ws = new ClientWebSocket();
+    private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+    private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+    private readonly object _pendingLock = new object();
+    private readonly Dictionary<int, TaskCompletionSource<Dictionary<string, object>>> _pending =
+        new Dictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
+    private int _nextId;
+    private string _newDocScriptId;
+    private string _pinnedOriginKey;
+    private int _closed;
+
+    public bool IsClosed { get { return Volatile.Read(ref _closed) != 0 || _ws.State != WebSocketState.Open; } }
+
+    public NativeTargetSession(
+        CdpTargetInfo target,
+        Action<string> onClosed,
+        Action<string, string, string> onMainFrameNavigated)
+    {
+        _target = target;
+        _onClosed = onClosed;
+        _onMainFrameNavigated = onMainFrameNavigated;
+    }
+
+    public async Task ConnectAsync()
+    {
+        using (var openCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+        {
+            openCts.CancelAfter(6000);
+            await _ws.ConnectAsync(new Uri(_target.WsUrl), openCts.Token);
+        }
+
+        // Start background receive loop to resolve CDP command replies and watch Page.frameNavigated.
+        var unused = Task.Run((Func<Task>)ReceiveLoopAsync);
+        await SendAsync("Page.enable", new Dictionary<string, object>());
+    }
+
+    private async Task ReceiveLoopAsync()
+    {
+        var buffer = new byte[16384];
+        try
+        {
+            while (!_cts.IsCancellationRequested && _ws.State == WebSocketState.Open)
+            {
+                using (var ms = new MemoryStream())
+                {
+                    WebSocketReceiveResult result;
+                    do
+                    {
+                        result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            CloseInternal();
+                            return;
+                        }
+                        if (result.Count > 0)
+                        {
+                            ms.Write(buffer, 0, result.Count);
+                        }
+                    } while (!result.EndOfMessage);
+
+                    if (result.MessageType != WebSocketMessageType.Text) continue;
+
+                    var json = Encoding.UTF8.GetString(ms.ToArray());
+                    try
+                    {
+                        var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                        var msg = ser.DeserializeObject(json) as Dictionary<string, object>;
+                        if (msg == null) continue;
+
+                        if (msg.ContainsKey("id"))
+                        {
+                            int id = Convert.ToInt32(msg["id"]);
+                            TaskCompletionSource<Dictionary<string, object>> tcs = null;
+                            lock (_pendingLock)
+                            {
+                                if (_pending.TryGetValue(id, out tcs))
+                                {
+                                    _pending.Remove(id);
+                                }
+                            }
+                            if (tcs != null)
+                            {
+                                if (msg.ContainsKey("error") && msg["error"] != null)
+                                {
+                                    tcs.TrySetException(new Exception("CDP error: " + ser.Serialize(msg["error"])));
+                                }
+                                else
+                                {
+                                    var res = msg.ContainsKey("result")
+                                        ? msg["result"] as Dictionary<string, object>
+                                        : null;
+                                    tcs.TrySetResult(res ?? new Dictionary<string, object>());
+                                }
+                            }
+                        }
+                        else if (msg.ContainsKey("method") &&
+                                 string.Equals(Convert.ToString(msg["method"]), "Page.frameNavigated", StringComparison.Ordinal))
+                        {
+                            var p = msg.ContainsKey("params") ? msg["params"] as Dictionary<string, object> : null;
+                            var frame = p != null && p.ContainsKey("frame") ? p["frame"] as Dictionary<string, object> : null;
+                            if (frame != null)
+                            {
+                                bool isSubframe = frame.ContainsKey("parentId") && frame["parentId"] != null &&
+                                                  !string.IsNullOrEmpty(Convert.ToString(frame["parentId"]));
+                                if (!isSubframe && _onMainFrameNavigated != null)
+                                {
+                                    var frameUrl = frame.ContainsKey("url") && frame["url"] != null
+                                        ? Convert.ToString(frame["url"])
+                                        : "";
+                                    _onMainFrameNavigated(_target.Id, frameUrl, _pinnedOriginKey ?? "");
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore malformed or unrelated CDP event frames.
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Connection dropped or cancelled.
+        }
+        finally
+        {
+            CloseInternal();
+        }
+    }
+
+    public async Task<Dictionary<string, object>> SendAsync(string method, Dictionary<string, object> parameters)
+    {
+        int id = Interlocked.Increment(ref _nextId);
+        var tcs = new TaskCompletionSource<Dictionary<string, object>>();
+        lock (_pendingLock)
+        {
+            if (IsClosed) throw new InvalidOperationException("CDP session is closed.");
+            _pending[id] = tcs;
+        }
+
+        var payloadObj = new Dictionary<string, object>
+        {
+            { "id", id },
+            { "method", method },
+            { "params", parameters ?? new Dictionary<string, object>() }
+        };
+        var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+        var bytes = Encoding.UTF8.GetBytes(ser.Serialize(payloadObj));
+
+        bool entered = false;
+        try
+        {
+            await _sendLock.WaitAsync(_cts.Token);
+            entered = true;
+            using (var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+            {
+                sendCts.CancelAfter(8000);
+                await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
+            }
+        }
+        catch
+        {
+            lock (_pendingLock) { _pending.Remove(id); }
+            throw;
+        }
+        finally
+        {
+            if (entered)
+            {
+                try { _sendLock.Release(); } catch { }
+            }
+        }
+
+        var completed = await Task.WhenAny(tcs.Task, Task.Delay(8000, _cts.Token));
+        if (completed != tcs.Task)
+        {
+            lock (_pendingLock) { _pending.Remove(id); }
+            throw new TimeoutException("CDP timeout calling " + method);
+        }
+        return await tcs.Task;
+    }
+
+    public async Task ClearRegisteredScriptAsync()
+    {
+        if (string.IsNullOrEmpty(_newDocScriptId)) return;
+        var idToRemove = _newDocScriptId;
+        _newDocScriptId = null;
+        try
+        {
+            await SendAsync("Page.removeScriptToEvaluateOnNewDocument", new Dictionary<string, object>
+            {
+                { "identifier", idToRemove }
+            });
+        }
+        catch { }
+    }
+
+    public async Task<bool> ApplyBundleAsync(string source, string fallbackTitle)
+    {
+        var probe = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
+        {
+            { "expression", "JSON.stringify({ url: location.href || '', title: document.title || '' })" },
+            { "returnByValue", true }
+        });
+
+        string liveUrl = "";
+        string liveTitle = "";
+        if (probe.ContainsKey("result"))
+        {
+            var r = probe["result"] as Dictionary<string, object>;
+            if (r != null && r.ContainsKey("value") && r["value"] != null)
+            {
+                var raw = Convert.ToString(r["value"]);
+                try
+                {
+                    var ser = new JavaScriptSerializer();
+                    var parsed = ser.DeserializeObject(raw) as Dictionary<string, object>;
+                    if (parsed != null)
+                    {
+                        if (parsed.ContainsKey("url") && parsed["url"] != null) liveUrl = Convert.ToString(parsed["url"]);
+                        if (parsed.ContainsKey("title") && parsed["title"] != null) liveTitle = Convert.ToString(parsed["title"]);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        var effectiveTitle = !string.IsNullOrEmpty(liveTitle) ? liveTitle : (fallbackTitle ?? "");
+        var pinnedOrigin = TargetEligibility.ComputePinnedOriginKey(liveUrl);
+        if (string.IsNullOrEmpty(pinnedOrigin) || !TargetEligibility.IsEligibleT3Target(effectiveTitle, liveUrl))
+        {
+            _pinnedOriginKey = null;
+            await ClearRegisteredScriptAsync();
+            return false;
+        }
+
+        _pinnedOriginKey = pinnedOrigin;
+        var guardedSource = TargetEligibility.WrapBundleWithPinnedOriginGuard(source, pinnedOrigin);
+
+        await ClearRegisteredScriptAsync();
+
+        var added = await SendAsync("Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
+        {
+            { "source", guardedSource }
+        });
+        if (added.ContainsKey("identifier") && added["identifier"] != null)
+        {
+            _newDocScriptId = Convert.ToString(added["identifier"]);
+        }
+
+        var evalRes = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
+        {
+            { "expression", guardedSource },
+            { "awaitPromise", false },
+            { "returnByValue", true }
+        });
+        if (evalRes.ContainsKey("exceptionDetails") && evalRes["exceptionDetails"] != null)
+        {
+            throw new Exception("Bundle runtime evaluation error");
+        }
+        return true;
+    }
+
+    private void CloseInternal()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        try { _cts.Cancel(); } catch { }
+        lock (_pendingLock)
+        {
+            foreach (var kv in _pending)
+            {
+                kv.Value.TrySetCanceled();
+            }
+            _pending.Clear();
+        }
+        try { _ws.Dispose(); } catch { }
+        if (_onClosed != null) _onClosed(_target.Id);
+    }
+
+    public void Dispose()
+    {
+        CloseInternal();
+    }
+}
+
+/// <summary>
+/// Built-in zero-dependency Windows CDP Plugin Host & Hot-Reload Watcher.
+/// Runs inside `T3 Plugin Launcher.exe --host --port <port>` with a per-port single-instance mutex.
+/// </summary>
+internal sealed class NativePluginHost
+{
+    private readonly string _baseDir;
+    private readonly int _port;
+    private readonly string _expectedExePath;
+    private readonly int _expectedPid;
+    private readonly object _sessionsLock = new object();
+    private readonly Dictionary<string, NativeTargetSession> _sessions = new Dictionary<string, NativeTargetSession>();
+    private readonly SemaphoreSlim _syncGate = new SemaphoreSlim(1, 1);
+    private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
+    private readonly object _debounceLock = new object();
+    private Timer _debounceTimer;
+    private volatile bool _stopping;
+
+    public NativePluginHost(string baseDir, int port, string expectedExePath, int expectedPid)
+    {
+        _baseDir = baseDir;
+        _port = port;
+        _expectedExePath = expectedExePath;
+        _expectedPid = expectedPid;
+    }
+
+    private string BuildBundle()
+    {
+        var runtimePath = System.IO.Path.Combine(_baseDir, "runtime", "manager.js");
+        var pluginsDir = System.IO.Path.Combine(_baseDir, "plugins");
+        var sb = new StringBuilder(65536);
+
+        sb.AppendLine("  window.__t3CodePlusMode = \"desktop\";");
+        sb.AppendLine("  /* === T3 Code Plugin Launcher Runtime === */");
+        sb.AppendLine(File.ReadAllText(runtimePath, Encoding.UTF8));
+
+        if (Directory.Exists(pluginsDir))
+        {
+            var files = Directory.GetFiles(pluginsDir, "*.js");
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            var ser = new JavaScriptSerializer();
+            foreach (var file in files)
+            {
+                var name = System.IO.Path.GetFileName(file);
+                if (name.StartsWith("_", StringComparison.Ordinal)) continue;
+                var code = File.ReadAllText(file, Encoding.UTF8);
+                sb.AppendLine("\n/* === Plugin: " + name + " === */");
+                sb.AppendLine("try {");
+                sb.AppendLine(code);
+                sb.AppendLine("} catch (err) { console.error(\"[T3PM] Failed loading \" + " + ser.Serialize(name) + ", err); }");
+            }
+        }
+        return sb.ToString();
+    }
+
+    private List<CdpTargetInfo> FetchEligibleT3Targets(out bool portConflict, out bool endpointReachable)
+    {
+        portConflict = false;
+        endpointReachable = false;
+
+        // 1. Verify TCP listener ownership BEFORE speaking HTTP or WebSocket to the port.
+        var ownership = TcpListenerInspector.CheckListenerOwnership(_port, _expectedExePath, _expectedPid);
+        if (ownership == ListenerOwnership.NotListening)
+        {
+            return new List<CdpTargetInfo>();
+        }
+        if (ownership == ListenerOwnership.ForeignProcess)
+        {
+            portConflict = true;
+            return new List<CdpTargetInfo>();
+        }
+
+        // 2. Direct loopback HTTP discovery with redirects disabled.
+        var versionJson = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + _port + "/json/version", 2000);
+        var listJson = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + _port + "/json/list", 2000);
+        endpointReachable = true;
+
+        var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+        var verObj = ser.DeserializeObject(versionJson) as Dictionary<string, object>;
+        var listObj = ser.DeserializeObject(listJson) as object[];
+
+        var ua = verObj != null && verObj.ContainsKey("User-Agent") ? Convert.ToString(verObj["User-Agent"]) : "";
+        var browser = verObj != null && verObj.ContainsKey("Browser") ? Convert.ToString(verObj["Browser"]) : "";
+        bool looksElectron = ua.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             ua.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             browser.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (!looksElectron)
+        {
+            portConflict = true;
+            return new List<CdpTargetInfo>();
+        }
+
+        var results = new List<CdpTargetInfo>();
+        if (listObj != null)
+        {
+            foreach (var item in listObj)
+            {
+                var d = item as Dictionary<string, object>;
+                if (d == null) continue;
+                var type = d.ContainsKey("type") ? Convert.ToString(d["type"]) : "";
+                if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase)) continue;
+                var wsUrl = d.ContainsKey("webSocketDebuggerUrl") ? Convert.ToString(d["webSocketDebuggerUrl"]) : "";
+                var url = d.ContainsKey("url") ? Convert.ToString(d["url"]) : "";
+                var title = d.ContainsKey("title") ? Convert.ToString(d["title"]) : "";
+                var id = d.ContainsKey("id") ? Convert.ToString(d["id"]) : "";
+
+                if (string.IsNullOrEmpty(id)) continue;
+                if (!TargetEligibility.IsSafeLoopbackWsUrl(wsUrl, _port)) continue;
+                if (url.StartsWith("devtools://", StringComparison.OrdinalIgnoreCase) ||
+                    url.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Validate each target individually so mixed target lists never attach to external/non-T3 pages.
+                if (!TargetEligibility.IsEligibleT3Target(title, url)) continue;
+
+                results.Add(new CdpTargetInfo { Id = id, Title = title, Url = url, WsUrl = wsUrl });
+            }
+        }
+
+        return results;
+    }
+
+    private void OnSessionMainFrameNavigated(string targetId, string frameUrl, string pinnedOriginKey)
+    {
+        if (_stopping) return;
+        if (string.IsNullOrEmpty(pinnedOriginKey) || !TargetEligibility.MatchesPinnedOrigin(frameUrl, pinnedOriginKey))
+        {
+            // Immediately detach & remove document-start script when a tab navigates to ANY other origin (including another localhost app).
+            Task.Run(async () =>
+            {
+                await _syncGate.WaitAsync();
+                try
+                {
+                    NativeTargetSession session = null;
+                    lock (_sessionsLock)
+                    {
+                        if (_sessions.TryGetValue(targetId, out session))
+                        {
+                            _sessions.Remove(targetId);
+                        }
+                    }
+                    if (session != null)
+                    {
+                        try { await session.ClearRegisteredScriptAsync(); } catch { }
+                        session.Dispose();
+                    }
+                }
+                finally
+                {
+                    _syncGate.Release();
+                }
+            });
+        }
+        else
+        {
+            // Re-verify target eligibility on in-origin main-frame navigation.
+            Task.Run(async () =>
+            {
+                try { await SyncTargetsAsync(false); } catch { }
+            });
+        }
+    }
+
+    private async Task<int> SyncTargetsAsync(bool forceReapplyExisting)
+    {
+        await _syncGate.WaitAsync();
+        try
+        {
+            bool conflict;
+            bool reachable;
+            var eligibleTargets = FetchEligibleT3Targets(out conflict, out reachable);
+            if (conflict) throw new InvalidOperationException("PORT_CONFLICT");
+            if (!reachable) throw new InvalidOperationException("ENDPOINT_UNREACHABLE");
+
+            var eligibleIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var t in eligibleTargets) eligibleIds.Add(t.Id);
+
+            // Detach any cached session whose target closed or navigated to an ineligible page.
+            var staleSessions = new List<NativeTargetSession>();
+            lock (_sessionsLock)
+            {
+                var toRemove = new List<string>();
+                foreach (var kv in _sessions)
+                {
+                    if (!eligibleIds.Contains(kv.Key) || kv.Value.IsClosed)
+                    {
+                        toRemove.Add(kv.Key);
+                        staleSessions.Add(kv.Value);
+                    }
+                }
+                foreach (var k in toRemove) _sessions.Remove(k);
+            }
+            foreach (var stale in staleSessions)
+            {
+                try { await stale.ClearRegisteredScriptAsync(); } catch { }
+                try { stale.Dispose(); } catch { }
+            }
+
+            if (eligibleTargets.Count == 0) return 0;
+
+            var source = BuildBundle();
+            int injected = 0;
+
+            foreach (var target in eligibleTargets)
+            {
+                NativeTargetSession session = null;
+                bool isNew;
+                lock (_sessionsLock)
+                {
+                    _sessions.TryGetValue(target.Id, out session);
+                    isNew = (session == null || session.IsClosed);
+                }
+
+                if (isNew)
+                {
+                    session = new NativeTargetSession(
+                        target,
+                        id => { lock (_sessionsLock) { _sessions.Remove(id); } },
+                        OnSessionMainFrameNavigated
+                    );
+                    try
+                    {
+                        await session.ConnectAsync();
+                        lock (_sessionsLock) { _sessions[target.Id] = session; }
+                    }
+                    catch
+                    {
+                        session.Dispose();
+                        continue;
+                    }
+                }
+
+                if (isNew || forceReapplyExisting)
+                {
+                    try
+                    {
+                        if (await session.ApplyBundleAsync(source, target.Title))
+                        {
+                            injected++;
+                        }
+                        else
+                        {
+                            // Never cache a skipped/ineligible session so external->eligible navigation attaches later.
+                            lock (_sessionsLock) { _sessions.Remove(target.Id); }
+                            session.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                        lock (_sessionsLock) { _sessions.Remove(target.Id); }
+                        session.Dispose();
+                    }
+                }
+            }
+            return injected;
+        }
+        finally
+        {
+            _syncGate.Release();
+        }
+    }
+
+    private void SetupWatchers()
+    {
+        var dirs = new[]
+        {
+            System.IO.Path.Combine(_baseDir, "plugins"),
+            System.IO.Path.Combine(_baseDir, "runtime")
+        };
+
+        FileSystemEventHandler onChanged = (s, e) => ScheduleReload();
+        RenamedEventHandler onRenamed = (s, e) => ScheduleReload();
+
+        foreach (var dir in dirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                var fsw = new FileSystemWatcher(dir)
+                {
+                    IncludeSubdirectories = false,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    EnableRaisingEvents = true
+                };
+                fsw.Changed += onChanged;
+                fsw.Created += onChanged;
+                fsw.Deleted += onChanged;
+                fsw.Renamed += onRenamed;
+                _watchers.Add(fsw);
+            }
+            catch { }
+        }
+    }
+
+    private void ScheduleReload()
+    {
+        lock (_debounceLock)
+        {
+            if (_stopping) return;
+            if (_debounceTimer == null)
+            {
+                _debounceTimer = new Timer(_ =>
+                {
+                    if (_stopping) return;
+                    try { SyncTargetsAsync(true).GetAwaiter().GetResult(); } catch { }
+                }, null, 280, Timeout.Infinite);
+            }
+            else
+            {
+                _debounceTimer.Change(280, Timeout.Infinite);
+            }
+        }
+    }
+
+    public int Run()
+    {
+        using (var hostMutex = new Mutex(false, "Local\\T3PluginHost_" + _port))
+        {
+            bool acquired = false;
+            try
+            {
+                acquired = hostMutex.WaitOne(0, false);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired) return 0; // Another host instance already manages this port.
+
+            try
+            {
+                // Initial rapid attach window (up to 25 seconds, 80ms polling).
+                var deadline = DateTime.UtcNow.AddSeconds(25);
+                bool everReachedEndpoint = false;
+                while (!_stopping && DateTime.UtcNow < deadline)
+                {
+                    try
+                    {
+                        int injected = SyncTargetsAsync(true).GetAwaiter().GetResult();
+                        everReachedEndpoint = true;
+                        if (injected > 0) break;
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        if (ex.Message == "PORT_CONFLICT") return 2;
+                    }
+                    catch { }
+                    Thread.Sleep(80);
+                }
+
+                if (!everReachedEndpoint) return 1;
+
+                SetupWatchers();
+
+                // Poll for newly opened windows or external->eligible navigations; exit cleanly when T3 shuts down.
+                int consecutiveFailures = 0;
+                while (!_stopping)
+                {
+                    Thread.Sleep(900);
+                    try
+                    {
+                        SyncTargetsAsync(false).GetAwaiter().GetResult();
+                        consecutiveFailures = 0;
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        if (ex.Message == "PORT_CONFLICT") return 2;
+                        consecutiveFailures++;
+                        int openCount;
+                        lock (_sessionsLock) { openCount = _sessions.Count; }
+                        if (consecutiveFailures >= 4 && openCount == 0)
+                        {
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        consecutiveFailures++;
+                        int openCount;
+                        lock (_sessionsLock) { openCount = _sessions.Count; }
+                        if (consecutiveFailures >= 4 && openCount == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+                return 0;
+            }
+            finally
+            {
+                lock (_debounceLock)
+                {
+                    _stopping = true;
+                    if (_debounceTimer != null)
+                    {
+                        _debounceTimer.Dispose();
+                        _debounceTimer = null;
+                    }
+                }
+                foreach (var w in _watchers) { try { w.Dispose(); } catch { } }
+                lock (_sessionsLock)
+                {
+                    foreach (var s in _sessions.Values) { try { s.Dispose(); } catch { } }
+                    _sessions.Clear();
+                }
+                try { hostMutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+}
+
 internal static class Program
 {
     [DllImport("user32.dll")]
@@ -210,6 +1247,14 @@ internal static class Program
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    private const int SW_RESTORE = 9;
 
     private static void EnablePerMonitorHighDpi()
     {
@@ -318,73 +1363,23 @@ internal static class Program
         return null;
     }
 
-    private static bool ValidateNode22(out string nodeError)
+    private static EndpointProbeResult ProbeCdpEndpoint(int port, string expectedExePath)
     {
-        nodeError = null;
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "node.exe",
-                Arguments = "-v",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-            using (var proc = Process.Start(psi))
-            {
-                if (proc == null)
-                {
-                    nodeError = "无法启动 node.exe，请先安装 Node.js >= 22。";
-                    return false;
-                }
-                var output = proc.StandardOutput.ReadToEnd().Trim();
-                if (!proc.WaitForExit(3000) || proc.ExitCode != 0)
-                {
-                    nodeError = "检测 Node.js 版本失败，请确认已正确安装 Node.js >= 22。";
-                    return false;
-                }
-                var trimmed = output.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? output.Substring(1) : output;
-                var parts = trimmed.Split('.');
-                int major;
-                if (parts.Length == 0 || !int.TryParse(parts[0], out major) || major < 22)
-                {
-                    nodeError = "当前 Node.js 版本为 " + output + "，T3 Plugin Launcher 需要 Node.js >= 22（内置原生 WebSocket）。";
-                    return false;
-                }
-                return true;
-            }
-        }
-        catch
-        {
-            nodeError = "未找到 node.exe（Node.js）。请先安装 Node.js >= 22 并确保 node 在 PATH 中。";
-            return false;
-        }
-    }
+        // 1. Verify TCP listener ownership before making any HTTP call.
+        var ownership = TcpListenerInspector.CheckListenerOwnership(port, expectedExePath, 0);
+        if (ownership == ListenerOwnership.NotListening) return EndpointProbeResult.NotListening;
+        if (ownership == ListenerOwnership.ForeignProcess) return EndpointProbeResult.PortConflict;
 
-    private static EndpointProbeResult ProbeCdpEndpoint(int port)
-    {
         try
         {
-            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/json/version");
-            req.Timeout = 700;
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var reader = new StreamReader(resp.GetResponseStream()))
-            {
-                if (resp.StatusCode != HttpStatusCode.OK) return EndpointProbeResult.NotListening;
-                var body = reader.ReadToEnd();
-                if (body.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    body.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return EndpointProbeResult.T3Ready;
-                }
-                return EndpointProbeResult.PortConflict;
-            }
+            var body = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + port + "/json/version", 700);
+            bool looksElectron = body.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 body.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0;
+            return looksElectron ? EndpointProbeResult.T3Ready : EndpointProbeResult.PortConflict;
         }
         catch
         {
-            return EndpointProbeResult.NotListening;
+            return EndpointProbeResult.PortConflict;
         }
     }
 
@@ -399,93 +1394,213 @@ internal static class Program
 
         foreach (var p in Process.GetProcesses())
         {
+            bool keep = false;
             try
             {
                 if (p.Id == selfId) continue;
-                string procPath = null;
-                try { procPath = p.MainModule.FileName; } catch { }
+                string procPath = TcpListenerInspector.TryGetProcessImagePath(p.Id);
 
                 if (!string.IsNullOrEmpty(procPath) && !string.IsNullOrEmpty(fullTarget))
                 {
                     if (string.Equals(System.IO.Path.GetFullPath(procPath), fullTarget, StringComparison.OrdinalIgnoreCase))
                     {
                         matches.Add(p);
+                        keep = true;
                     }
                     continue;
                 }
 
-                // Fallback when MainModule is inaccessible: exact process name match only.
                 var name = p.ProcessName;
                 if ((!string.IsNullOrEmpty(expectedName) && string.Equals(name, expectedName, StringComparison.OrdinalIgnoreCase)) ||
                     string.Equals(name, "T3 Code (Beta)", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(name, "T3 Code", StringComparison.OrdinalIgnoreCase))
                 {
                     matches.Add(p);
+                    keep = true;
                 }
             }
             catch { }
+            finally
+            {
+                if (!keep)
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
         }
         return matches;
+    }
+
+    private static void DisposeProcessList(List<Process> list)
+    {
+        if (list == null) return;
+        foreach (var p in list)
+        {
+            try { p.Dispose(); } catch { }
+        }
+    }
+
+    private static void FocusExistingTargetWindow(string targetExePath)
+    {
+        var targets = FindRunningTargetProcesses(targetExePath);
+        try
+        {
+            foreach (var p in targets)
+            {
+                try
+                {
+                    if (p.MainWindowHandle != IntPtr.Zero)
+                    {
+                        ShowWindow(p.MainWindowHandle, SW_RESTORE);
+                        SetForegroundWindow(p.MainWindowHandle);
+                        return;
+                    }
+                }
+                catch { }
+            }
+        }
+        finally
+        {
+            DisposeProcessList(targets);
+        }
     }
 
     private static bool CloseTargetProcessesSafely(string targetExePath)
     {
         var targets = FindRunningTargetProcesses(targetExePath);
-        foreach (var p in targets)
+        try
         {
-            try
+            foreach (var p in targets)
             {
-                if (!p.HasExited)
+                try
                 {
-                    if (!p.CloseMainWindow() || !p.WaitForExit(2500))
+                    if (!p.HasExited)
                     {
-                        p.Kill();
-                        p.WaitForExit(2000);
+                        if (!p.CloseMainWindow() || !p.WaitForExit(2500))
+                        {
+                            p.Kill();
+                            p.WaitForExit(2000);
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
+        }
+        finally
+        {
+            DisposeProcessList(targets);
         }
 
-        // Verify all target processes actually exited before relaunching.
         for (int i = 0; i < 12; i++)
         {
-            if (FindRunningTargetProcesses(targetExePath).Count == 0) return true;
+            var remaining = FindRunningTargetProcesses(targetExePath);
+            int count = remaining.Count;
+            DisposeProcessList(remaining);
+            if (count == 0) return true;
             Thread.Sleep(200);
         }
         return false;
     }
 
-    private static void LaunchHostAndT3(string baseDir, string hostPath, string t3ExePath, int port, bool alreadyListening)
+    private static string QuoteArg(string value)
     {
-        // Start CDP host FIRST (host.mjs enforces an atomic per-port lock so duplicate watchers never accumulate).
-        Process.Start(new ProcessStartInfo
+        if (string.IsNullOrEmpty(value)) return "\"\"";
+        return "\"" + value.Replace("\"", "\\\"") + "\"";
+    }
+
+    private static void LaunchBuiltInHostAndT3(string baseDir, string t3ExePath, int port, bool alreadyListening)
+    {
+        // Spawn self in silent --host mode (uses built-in .NET ClientWebSocket — zero Node.js required).
+        var selfExe = Process.GetCurrentProcess().MainModule.FileName;
+        var hostArgs = "--host --port " + port + " --t3-exe " + QuoteArg(t3ExePath);
+        using (Process.Start(new ProcessStartInfo
         {
-            FileName = "node.exe",
-            Arguments = "\"" + hostPath + "\" --port " + port + " --watch",
+            FileName = selfExe,
+            Arguments = hostArgs,
             WorkingDirectory = baseDir,
             UseShellExecute = false,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden
-        });
+        })) { }
 
-        if (!alreadyListening)
+        if (alreadyListening)
         {
-            Process.Start(new ProcessStartInfo
+            FocusExistingTargetWindow(t3ExePath);
+            return;
+        }
+
+        using (var t3Proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = t3ExePath,
+            Arguments = "--remote-debugging-port=" + port,
+            UseShellExecute = false
+        }))
+        {
+            // Keep launchMutex held briefly until CDP comes online (or up to 5s) so rapid double-clicks
+            // cannot mistake the freshly started T3 instance for a conflicting non-CDP instance.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
             {
-                FileName = t3ExePath,
-                Arguments = "--remote-debugging-port=" + port,
-                UseShellExecute = false
-            });
+                if (ProbeCdpEndpoint(port, t3ExePath) == EndpointProbeResult.T3Ready) break;
+                if (t3Proc != null && t3Proc.HasExited) break;
+                Thread.Sleep(150);
+            }
         }
     }
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+
+        // Background native CDP host mode: `T3 Plugin Launcher.exe --host --port 9229 [--t3-exe <path>] [--expected-pid <pid>]`
+        bool isHostMode = false;
+        int cliPort = 0;
+        string cliT3Exe = null;
+        int cliExpectedPid = 0;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--host", StringComparison.OrdinalIgnoreCase))
+            {
+                isHostMode = true;
+            }
+            else if (string.Equals(args[i], "--port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                int.TryParse(args[++i], out cliPort);
+            }
+            else if (string.Equals(args[i], "--t3-exe", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                cliT3Exe = args[++i];
+            }
+            else if (string.Equals(args[i], "--expected-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                int.TryParse(args[++i], out cliExpectedPid);
+            }
+        }
+
+        if (isHostMode)
+        {
+            string ignoredCfgErr;
+            var hostCfg = LoadConfig(baseDir, out ignoredCfgErr);
+            string ignoredPortErr;
+            int hostPort = (cliPort >= 1 && cliPort <= 65535) ? cliPort : ResolvePort(hostCfg, out ignoredPortErr);
+            if (hostPort < 1 || hostPort > 65535) hostPort = 9229;
+
+            string expectedExe = cliT3Exe;
+            if (string.IsNullOrEmpty(expectedExe))
+            {
+                string ignoredExeErr;
+                expectedExe = ResolveT3Executable(baseDir, hostCfg, out ignoredExeErr);
+            }
+
+            var host = new NativePluginHost(baseDir, hostPort, expectedExe, cliExpectedPid);
+            Environment.ExitCode = host.Run();
+            return;
+        }
+
         EnablePerMonitorHighDpi();
 
-        var baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string cfgErr;
         var config = LoadConfig(baseDir, out cfgErr);
         if (cfgErr != null)
@@ -502,31 +1617,25 @@ internal static class Program
             return;
         }
 
-        // Serialize repeated clicks on the same user + port with a named OS mutex.
-        bool createdNew;
-        using (var launchMutex = new Mutex(true, "Local\\T3PluginLauncher_" + port, out createdNew))
+        using (var launchMutex = new Mutex(false, "Local\\T3PluginLauncher_" + port))
         {
-            if (!createdNew)
+            bool acquired = false;
+            try
             {
-                // Another launcher instance is already handling launch/restart for this port.
-                return;
+                acquired = launchMutex.WaitOne(0, false);
             }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired) return;
 
             try
             {
-                // Pre-flight validate EVERY prerequisite BEFORE closing any running T3 instance!
-                var hostPath = System.IO.Path.Combine(baseDir, "host", "host.mjs");
                 var runtimePath = System.IO.Path.Combine(baseDir, "runtime", "manager.js");
-                if (!File.Exists(hostPath) || !File.Exists(runtimePath))
+                if (!File.Exists(runtimePath))
                 {
-                    ShowError("插件包文件不完整（缺少 host/host.mjs 或 runtime/manager.js）。\n请确认已解压完整目录，不要单独移动 T3 Plugin Launcher.exe。");
-                    return;
-                }
-
-                string nodeErr;
-                if (!ValidateNode22(out nodeErr))
-                {
-                    ShowError(nodeErr);
+                    ShowError("插件包文件不完整（缺少 runtime/manager.js）。\n请使用安装器重新安装或确认已解压完整目录，不要单独移动 T3 Plugin Launcher.exe。");
                     return;
                 }
 
@@ -538,7 +1647,7 @@ internal static class Program
                     return;
                 }
 
-                var probe = ProbeCdpEndpoint(port);
+                var probe = ProbeCdpEndpoint(port, t3ExePath);
                 if (probe == EndpointProbeResult.PortConflict)
                 {
                     ShowError("端口 " + port + " 已被其他程序（非 T3 Code）占用。\n请在 t3-plugin-launcher.config.json 或环境变量 T3_PLUGIN_PORT 中更换一个空闲端口。");
@@ -547,7 +1656,13 @@ internal static class Program
 
                 var logoPath = System.IO.Path.Combine(baseDir, "assets", "icon.png");
 
-                if (probe == EndpointProbeResult.NotListening && FindRunningTargetProcesses(t3ExePath).Count > 0)
+                var runningTargets = probe == EndpointProbeResult.NotListening
+                    ? FindRunningTargetProcesses(t3ExePath)
+                    : null;
+                bool hasRunningNonCdpT3 = runningTargets != null && runningTargets.Count > 0;
+                DisposeProcessList(runningTargets);
+
+                if (hasRunningNonCdpT3)
                 {
                     var app = new Application();
                     app.Run(new ConflictDialogWindow(logoPath, () =>
@@ -557,16 +1672,20 @@ internal static class Program
                             MessageBox.Show("未能完全关闭原版 T3 Code，请手动退出托盘图标后再试。", "T3 Plugin Launcher", MessageBoxButton.OK, MessageBoxImage.Warning);
                             return;
                         }
-                        LaunchHostAndT3(baseDir, hostPath, t3ExePath, port, false);
+                        LaunchBuiltInHostAndT3(baseDir, t3ExePath, port, false);
                     }));
                     return;
                 }
 
-                LaunchHostAndT3(baseDir, hostPath, t3ExePath, port, probe == EndpointProbeResult.T3Ready);
+                LaunchBuiltInHostAndT3(baseDir, t3ExePath, port, probe == EndpointProbeResult.T3Ready);
             }
             catch (Exception ex)
             {
                 ShowError("启动失败：\n" + ex.Message);
+            }
+            finally
+            {
+                try { launchMutex.ReleaseMutex(); } catch { }
             }
         }
     }

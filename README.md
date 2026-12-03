@@ -1,100 +1,84 @@
 <p align="center">
-  <img src="./assets/icon-preview.png" alt="T3 Code Plugin Launcher Icon" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/icon.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/icon-light.png" />
+    <img src="./assets/icon.png" alt="T3 Code Plugin Launcher" width="112" />
+  </picture>
 </p>
 
 <h1 align="center">T3 Code Plugin Launcher</h1>
 
 <p align="center">
-  <strong>Non-invasive plugin launcher & manager for <a href="https://github.com/pingdotgg/t3code">T3 Code</a> — highlight-to-Side-Chat <code>Ask</code> button, math reading polish, and frosted vector launch overlay.</strong>
-</p>
-
-<p align="center">
-  零侵入 T3 Code 桌面端 & Web 端轻量插件启动器 · 划词一键进 Side Chat · 雾化笔迹开屏蒙版 · 数学公式阅读增强
+  给 <a href="https://github.com/pingdotgg/t3code">T3 Code</a> 用的轻量插件启动器：不改原版安装包，支持一键安装与彻底卸载。
 </p>
 
 ---
 
-## Features / 核心特性
+## 功能简介
 
-- **Zero-invasion architecture / 零侵入架构**：不修改 `T3 Code` 安装包或 `app.asar`，官方升级不失效；**零第三方 npm 依赖**（基于 Node 22+ 原生 `fetch` / `WebSocket` 与 Windows 自带 `.NET csc.exe`）。
-- **Persistent reload-safe CDP host / 刷新不掉线**：`host/host.mjs --watch` 维持持久 CDP 会话，在 T3 Code 桌面端按 `Ctrl+R` 刷新后插件依然自动保留，同时具备单端口原子锁与目标身份校验，防止多开重复进程或误注入其他端口应用。
-- **Native-integrated Plugin Manager / 原生风格插件管理器**：
-  - 直接嵌入 T3 Code 左侧边栏底栏（`Settings` 旁）与右上角面板控制区，自动跟随亮/暗色与自定义主题；
-  - 支持单插件**即时启用/停用**（免重启，状态持久化）以及 `plugins/*.js` 保存即**热重载（Hot Reload）**；快捷键 `Alt + P`。
-- **3 Built-in Plugins / 开箱预装 3 款插件**：
-  1. **`plugins/side-ask.js` — 划词侧边提问 (`Ask`)**：
-     - 松开鼠标划选回复文字后，与原生 `Cite` 同步出现同款 glass 风格 **`Ask`** 按钮（也支持 `Alt + S`）；
-     - **单击一次**直接展开/聚焦右侧原生 Side Chat 面板并填入选中引用（支持 `Shift + 点击` 强制新建侧边栏），**无需额外 API Key，完整继承主线程上下文，不污染主对话**；
-     - 自动提取已渲染 KaTeX 公式的原始 LaTeX（`$...$` / `$$...$$`），不会复制出乱码重复文本。
-  2. **`plugins/launch-overlay.js` — 开屏雾化蒙版动画**：
-     - 直接蒙在 T3 Code 桌面窗口内的磨砂玻璃全屏启动动画：白色 `T3+` 矢量笔迹勾勒 → 陶瓷白填实 → 高光扫过，等待界面就绪后自动退雾淡出（随时可点击或按 `Esc` 跳过，自动遵循系统 `prefers-reduced-motion`；Web 端默认不抢占首屏，可在插件面板一键重播）。
-  3. **`plugins/math-reading-polish.js` — 数学公式阅读增强**：
-     - 优化宽块级 KaTeX 公式横向滚动与排版清晰度；**双击任意已渲染数学公式**即可一键复制原始 LaTeX 源码。
+1. **划词一键追问（`Ask`）**
+   - 在回复里选中任意文字，旁边会出现 **`Ask`** 按钮（快捷键 `Alt + S`）。
+   - 点一下直接带入右侧 **Side Chat** 继续追问，不打断主对话；按住 `Shift` 点击可新建侧边栏。
+   - 选中包含数学公式的段落时，会自动还原成干净的公式文本，不会乱码。
+2. **启动开屏动画**
+   - 打开 T3 Code 桌面端时播放一层磨砂 `T3+` 启动动画，界面就绪后自动淡出（随时可点击或按 `Esc` 跳过）。
+3. **内置插件管理面板（`Alt + P`）**
+   - 直接嵌在 T3 Code 左侧栏底部和右上角，随时开关单个插件，不用重启。
+   - 自己写的插件放进 `plugins/` 目录，保存后自动生效。
 
 ---
 
-## Quick Start / 快速上手
+## 安装与使用
 
-### Prerequisites / 环境要求
-- **Node.js >= 22**（使用内置 `WebSocket` 与 `fetch`，无需 `npm install`）
-- **T3 Code Desktop** 或 **T3 Code Web UI**
+### Windows 桌面端（最推荐，无需装 Node.js）
 
-### 1. Windows Desktop（推荐：开箱即用或一键编译 `T3 Plugin Launcher.exe`）
+1. 去 **[Releases](https://github.com/wdffdw07/t3code-plugin-launcher/releases/latest)** 下载 **`T3-Plugin-Launcher-Setup.exe`**。
+2. 双击安装（自动找到本地 T3 Code，免管理员权限，也不用装 Node.js）。
+3. 右键桌面或开始菜单里的 **`T3 Plugin Launcher` → 固定到任务栏**，以后直接从这里启动 T3 Code 即可。
 
-#### 方式 A：下载 Releases 便携包（免编译）
-1. 前往本仓库 **Releases** 页面下载 `t3code-plugin-launcher-win-x64.zip`。
-2. **解压整个压缩包到固定目录**（例如 `D:\Tools\t3code-plugin-launcher`，不要单独把 `T3 Plugin Launcher.exe` 拖出来）。
-3. 在文件夹里右键 **`T3 Plugin Launcher.exe` → 显示更多选项 → 固定到任务栏**，以后直接点击启动即可（若原版 T3 仍在托盘运行，会弹出圆角提示卡片供一键重启切换）。
+> - 想卸载时，直接在 Windows **设置 → 应用** 里卸载即可，完全不影响原版 T3 Code 和聊天记录。
+> - 覆盖升级会自动保留你自己放在 `plugins/` 里的自定义插件。
+> - 如果不想安装，也可以下载 Releases 里的便携压缩包 `t3code-plugin-launcher-win-x64.zip`，完整解压后直接双击 `T3 Plugin Launcher.exe`。
 
-#### 方式 B：从源码一键编译
-```powershell
-git clone https://github.com/wdffdw07/t3code-plugin-launcher.git
-cd t3code-plugin-launcher
+### macOS / Linux 桌面端（需要 Node.js >= 22）
 
-# 编译原生无黑窗启动器（使用 Windows 内置 csc.exe，无需 Visual Studio / .NET SDK）
-powershell -ExecutionPolicy Bypass -File .\launcher\build-launcher.ps1
-```
-
-> 自定义路径/端口（可选）：支持环境变量 `T3_CODE_EXE` / `T3_PLUGIN_PORT`，或在根目录创建 `t3-plugin-launcher.config.json`（相对路径相对于项目根目录解析，优先级：`CLI 参数 > 环境变量 > 配置文件 > 默认端口 9229`）：
-> ```json
-> {
->   "exePath": "D:\\Apps\\t3code\\T3 Code (Beta).exe",
->   "port": 9229
-> }
-> ```
-
-### 2. macOS / Linux Desktop（通用 CLI）
-
-> 注意：Electron 单实例模式不会给已打开的旧窗口补开调试端口，启动前请先**完全退出**原版 T3 Code（含菜单栏 / 系统托盘图标）。
+先完全退出原版 T3 Code，再执行：
 
 ```bash
-# macOS：先启动带 CDP 端口的 T3 Code，再挂载宿主
+# macOS
 open -a "T3 Code (Beta)" --args --remote-debugging-port=9229
 npm start
 
-# Linux（按实际安装命令替换，如 t3code / AppImage）
+# Linux（按实际安装命令替换）
 t3code --remote-debugging-port=9229 &
 npm start
 ```
 
-- 在前台运行 `npm start` 时按 `Ctrl + C` 可随时停止监听宿主；T3 Code 正常退出后宿主也会在几秒内自动退出。
-- 如只需单次注入后立即退出，运行 `node host/host.mjs`（不带 `--watch`；注意单次模式下在应用内 `Ctrl+R` 刷新页面后需重新运行注入）。
+### 浏览器 Web 版
 
-### 3. Browser Web UI（Chrome / Edge 扩展或油猴脚本）
-
-- **Chrome / Edge 扩展**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选择本仓库的 `web/extension` 目录。
-- **Tampermonkey / Violentmonkey**：新建脚本，粘入 `web/userscript/t3code-plugin-launcher.user.js` 保存即可。
-
-> **说明**：
-> - 默认匹配 `localhost`、`127.0.0.1`、`*.t3.gg`、`*.t3code.dev`、`*.ts.net`。如需用于自定义局域网/私有域名，请在 `web/extension/manifest.json`（遵循 [Chrome Match Patterns](https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns) 语法）或油猴 `@match` 中添加该域名后重新加载。
-> - 若通过非 `localhost` 的局域网地址访问，建议使用 **HTTPS**，否则浏览器可能限制 `navigator.clipboard.writeText`（影响双击复制公式源码和剪贴板回退）。
-> - 修改 `plugins/*.js` 后运行 `npm run build:web` 即可同步刷新扩展与油猴脚本。
+- **Chrome / Edge 扩展**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选择 `web/extension` 目录。
+- **油猴脚本**：在 Tampermonkey / Violentmonkey 中新建脚本，粘贴 `web/userscript/t3code-plugin-launcher.user.js` 保存即可。
 
 ---
 
-## Writing Your Own Plugin / 开发自定义插件
+## 自定义设置（可选）
 
-复制 `plugins/_template.js.disabled` 并在 `plugins/` 目录下改名为 `你的插件.js`（不以 `_` 开头即可自动识别；`--watch` 模式下保存后约 0.25 秒自动热重载进 T3 窗口）：
+如果 T3 Code 装在非默认路径，或想换端口，可在安装目录下新建 `t3-plugin-launcher.config.json`：
+
+```json
+{
+  "exePath": "D:\\Apps\\t3code\\T3 Code (Beta).exe",
+  "port": 9229
+}
+```
+
+也支持环境变量 `T3_CODE_EXE` 和 `T3_PLUGIN_PORT`。
+
+---
+
+## 自己写插件
+
+复制 `plugins/_template.js.disabled`，在 `plugins/` 目录下改名为 `my-plugin.js`（不以 `_` 开头即可）保存即可自动加载：
 
 ```js
 (() => {
@@ -104,12 +88,11 @@ npm start
     id: "my-plugin",
     name: "我的插件",
     version: "1.0.0",
-    description: "一句话描述功能",
+    description: "一句话说明用途",
     file: "plugins/my-plugin.js",
     defaultEnabled: true,
     mount(ctx) {
       ctx.toast("插件已加载");
-      // 返回清理函数，供关闭开关或热重载时自动卸载
       return () => {};
     },
   });
@@ -118,30 +101,15 @@ npm start
 
 ---
 
-## Project Structure / 目录结构
+## 从源码编译（开发者）
 
-```text
-t3code-plugin-launcher/
-├── runtime/manager.js              # 原生嵌入 T3 UI 的插件管理器运行时
-├── plugins/
-│   ├── side-ask.js                 # 划词 Ask 按钮 -> 直达右侧 Side Chat
-│   ├── launch-overlay.js           # 窗口内全屏雾化笔迹开屏蒙版
-│   ├── math-reading-polish.js      # KaTeX 宽公式滚动 & 双击复制源码
-│   └── _template.js.disabled       # 插件开发模板
-├── host/host.mjs                   # 零依赖 Node 22+ 持久会话 CDP 注入与热重载宿主
-├── launcher/
-│   ├── Launcher.cs                 # Win32/WPF Per-Monitor HiDPI 静默启动器源码
-│   ├── build-launcher.ps1          # 一键编译 T3 Plugin Launcher.exe
-│   ├── start.ps1                   # PowerShell CLI 启动脚本
-│   └── create-shortcut.ps1         # 创建桌面快捷方式
-├── web/
-│   ├── extension/                  # Chrome / Edge Manifest V3 扩展
-│   └── userscript/                 # Tampermonkey 油猴脚本
-├── assets/                         # 无边框白色 T3+ 图标 (PNG / ICO)
-├── demo/launch-animations-demo.html # 4 套开屏蒙版动画交互式演示页
-└── scripts/
-    ├── build-web.mjs               # 同步打包 Web 扩展与油猴脚本
-    └── check.mjs                   # 语法 / Chrome 匹配规则 / 打包完整性校验
+```powershell
+# 编译 Windows 单文件安装器 dist\T3-Plugin-Launcher-Setup.exe（使用系统自带 csc.exe）
+powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
+
+# 同步打包 Web 扩展与油猴脚本 / 运行检查
+npm run build:web
+npm run check
 ```
 
 ## License

@@ -150,7 +150,7 @@ async function fetchJson(url, timeoutMs = 2500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { signal: controller.signal, redirect: "error" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -169,16 +169,73 @@ function isSafeLoopbackWsUrl(wsUrl, expectedPort) {
   }
 }
 
-function isLikelyT3Endpoint(versionInfo, targets) {
-  const ua = String(versionInfo?.["User-Agent"] || "");
-  const browser = String(versionInfo?.Browser || "");
-  const looksElectron = /Electron/i.test(ua) || /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser);
-  const hasT3Page = targets.some((t) => {
-    const title = String(t.title || "");
-    const url = String(t.url || "");
-    return /t3\s*code/i.test(title) || /t3code/i.test(url) || (looksElectron && /^(https?:\/\/(127\.0\.0\.1|localhost)|file:\/\/|app:\/\/)/i.test(url));
-  });
-  return looksElectron || hasT3Page;
+function isEligiblePageUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol === "file:" || u.protocol === "app:") return true;
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isEligibleT3Target(title, rawUrl) {
+  if (!isEligiblePageUrl(rawUrl)) return false;
+  const safeTitle = String(title || "");
+  const safeUrl = String(rawUrl || "");
+  if (/t3\s*code/i.test(safeTitle)) return true;
+  if (/t3code/i.test(safeUrl)) return true;
+  return false;
+}
+
+function computePinnedOriginKey(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      if (!isEligiblePageUrl(rawUrl)) return "";
+      return u.origin.toLowerCase();
+    }
+    if (u.protocol === "app:") {
+      return `app://${u.host.toLowerCase()}`;
+    }
+    if (u.protocol === "file:") {
+      const clean = u.href.split(/[?#]/)[0];
+      const slash = clean.lastIndexOf("/");
+      return (slash >= 8 ? clean.slice(0, slash + 1) : "file:///").toLowerCase();
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function matchesPinnedOrigin(rawUrl, pinnedOriginKey) {
+  if (!pinnedOriginKey || !rawUrl) return false;
+  if (pinnedOriginKey.startsWith("file:")) {
+    try {
+      const u = new URL(String(rawUrl));
+      return u.protocol === "file:" && u.href.toLowerCase().startsWith(pinnedOriginKey);
+    } catch {
+      return false;
+    }
+  }
+  return computePinnedOriginKey(rawUrl) === pinnedOriginKey;
+}
+
+function wrapWithPinnedOriginGuard(rawSource, pinnedOriginKey) {
+  const pinnedJson = JSON.stringify(pinnedOriginKey);
+  let check;
+  if (pinnedOriginKey.startsWith("file:")) {
+    check = `if (String(location.protocol || "").toLowerCase() !== "file:" || !String(location.href || "").toLowerCase().startsWith(__pinnedOrigin)) return;`;
+  } else if (pinnedOriginKey.startsWith("app://")) {
+    check = `if ((String(location.protocol || "").toLowerCase() + "//" + String(location.host || "").toLowerCase()) !== __pinnedOrigin) return;`;
+  } else {
+    check = `if (String(location.origin || "").toLowerCase() !== __pinnedOrigin) return;`;
+  }
+  return `(() => {\n  if (window.top !== window.self) return;\n  const __pinnedOrigin = ${pinnedJson};\n  ${check}\n${rawSource}\n})();\n`;
 }
 
 async function fetchT3Targets(port) {
@@ -186,6 +243,11 @@ async function fetchT3Targets(port) {
     fetchJson(`http://127.0.0.1:${port}/json/version`),
     fetchJson(`http://127.0.0.1:${port}/json/list`),
   ]);
+
+  const ua = String(versionInfo?.["User-Agent"] || "");
+  const browser = String(versionInfo?.Browser || "");
+  const looksElectron = /Electron/i.test(ua) || /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser);
+  const explicitlyT3 = /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser);
 
   const pageTargets = (Array.isArray(rawTargets) ? rawTargets : []).filter(
     (t) =>
@@ -196,7 +258,10 @@ async function fetchT3Targets(port) {
       !String(t.url || "").startsWith("chrome-extension://")
   );
 
-  if (pageTargets.length > 0 && !isLikelyT3Endpoint(versionInfo, pageTargets)) {
+  const eligibleTargets = pageTargets.filter((t) => isEligibleT3Target(t.title, t.url));
+
+  // Reject non-Electron listeners AND generic Electron listeners whose pages are not T3 Code.
+  if (!looksElectron || (pageTargets.length > 0 && eligibleTargets.length === 0 && !explicitlyT3)) {
     const err = new Error(
       `Port ${port} is occupied by a non-T3 browser/app (${versionInfo?.Browser || "unknown"}). ` +
         `Refusing to inject. Choose a free port via T3_PLUGIN_PORT or t3-plugin-launcher.config.json.`
@@ -205,22 +270,24 @@ async function fetchT3Targets(port) {
     throw err;
   }
 
-  return pageTargets;
+  return eligibleTargets;
 }
 
 /**
  * Persistent CDP session per Electron page target.
  * Keeping the session open ensures Chromium retains Page.addScriptToEvaluateOnNewDocument
- * across full page reloads (Ctrl+R) and navigations.
+ * across full page reloads (Ctrl+R) while detaching immediately if the page leaves its pinned T3 origin.
  */
 class TargetSession {
-  constructor(target, onClosed) {
+  constructor(target, onClosed, onMainFrameNavigated) {
     this.target = target;
     this.onClosed = onClosed;
+    this.onMainFrameNavigated = onMainFrameNavigated;
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
     this.newDocScriptId = null;
+    this.pinnedOriginKey = "";
     this.closed = false;
   }
 
@@ -246,6 +313,11 @@ class TargetSession {
             this.pending.delete(msg.id);
             if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
             else res(msg.result);
+          } else if (msg.method === "Page.frameNavigated") {
+            const frame = msg.params?.frame;
+            if (frame && !frame.parentId) {
+              this.onMainFrameNavigated?.(this.target.id, String(frame.url || ""), this.pinnedOriginKey);
+            }
           }
         } catch {
           // ignore non-JSON frames
@@ -297,35 +369,52 @@ class TargetSession {
     });
   }
 
-  async applyBundle(source) {
-    // Verify this page is actually T3 Code (or still bootstrapping T3 Code) before injecting.
+  async clearRegisteredScript() {
+    if (!this.newDocScriptId) return;
+    const id = this.newDocScriptId;
+    this.newDocScriptId = null;
+    try {
+      await this.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: id });
+    } catch {
+      // ignore if already removed or closed
+    }
+  }
+
+  async applyBundle(source, fallbackTitle = "") {
     const probe = await this.send("Runtime.evaluate", {
-      expression: `({ title: document.title || "", url: location.href || "" })`,
+      expression: `JSON.stringify({ title: document.title || "", url: location.href || "" })`,
       returnByValue: true,
     });
-    const url = String(probe?.result?.value?.url || "");
-    if (/^https?:\/\/(?!(127\.0\.0\.1|localhost)\b)/i.test(url) && !/t3/i.test(url)) {
+    let liveUrl = "";
+    let liveTitle = "";
+    try {
+      const parsed = JSON.parse(String(probe?.result?.value || "{}"));
+      liveUrl = String(parsed.url || "");
+      liveTitle = String(parsed.title || "");
+    } catch {
+      // ignore
+    }
+
+    const effectiveTitle = liveTitle || fallbackTitle;
+    const pinnedOrigin = computePinnedOriginKey(liveUrl);
+    if (!pinnedOrigin || !isEligibleT3Target(effectiveTitle, liveUrl)) {
+      this.pinnedOriginKey = "";
+      await this.clearRegisteredScript();
       return false;
     }
 
-    if (this.newDocScriptId) {
-      try {
-        await this.send("Page.removeScriptToEvaluateOnNewDocument", {
-          identifier: this.newDocScriptId,
-        });
-      } catch {
-        // ignore if already removed
-      }
-      this.newDocScriptId = null;
-    }
+    this.pinnedOriginKey = pinnedOrigin;
+    const guardedSource = wrapWithPinnedOriginGuard(source, pinnedOrigin);
 
-    const added = await this.send("Page.addScriptToEvaluateOnNewDocument", { source });
+    await this.clearRegisteredScript();
+
+    const added = await this.send("Page.addScriptToEvaluateOnNewDocument", { source: guardedSource });
     if (added?.identifier) {
       this.newDocScriptId = added.identifier;
     }
 
     const evalRes = await this.send("Runtime.evaluate", {
-      expression: source,
+      expression: guardedSource,
       awaitPromise: false,
       returnByValue: true,
     });
@@ -398,19 +487,42 @@ async function main() {
     process.exit(0);
   });
 
+  const onMainFrameNavigated = (targetId, frameUrl, pinnedOriginKey) => {
+    if (stopping) return;
+    if (!pinnedOriginKey || !matchesPinnedOrigin(frameUrl, pinnedOriginKey)) {
+      const session = sessions.get(targetId);
+      if (session) {
+        sessions.delete(targetId);
+        void session.clearRegisteredScript().finally(() => session.close());
+      }
+    } else {
+      void enqueueSync("Navigation check", false);
+    }
+  };
+
   const syncTargets = async (reason, forceReapplyExisting = false) => {
     const { source, pluginNames } = buildBundle("desktop");
     // Validate bundle syntax before touching live sessions so a half-saved edit doesn't crash the host.
     new Function(source);
 
     const targets = await fetchT3Targets(port);
+    const eligibleIds = new Set(targets.map((t) => t.id));
+
+    for (const [id, existing] of [...sessions.entries()]) {
+      if (!eligibleIds.has(id) || existing.closed) {
+        sessions.delete(id);
+        await existing.clearRegisteredScript();
+        existing.close();
+      }
+    }
+
     let injectedCount = 0;
 
     for (const target of targets) {
       let session = sessions.get(target.id);
       const isNew = !session || session.closed;
       if (isNew) {
-        session = new TargetSession(target, (id) => sessions.delete(id));
+        session = new TargetSession(target, (id) => sessions.delete(id), onMainFrameNavigated);
         try {
           await session.connect();
           sessions.set(target.id, session);
@@ -422,8 +534,14 @@ async function main() {
 
       if (isNew || forceReapplyExisting) {
         try {
-          const ok = await session.applyBundle(source);
-          if (ok) injectedCount += 1;
+          const ok = await session.applyBundle(source, target.title || "");
+          if (ok) {
+            injectedCount += 1;
+          } else {
+            // Never cache a skipped session so external -> eligible navigation attaches later.
+            sessions.delete(target.id);
+            session.close();
+          }
         } catch (err) {
           console.error(`[T3 Plugin Launcher] Inject failed on ${target.title || target.id}: ${err.message}`);
           session.close();
@@ -482,6 +600,7 @@ async function main() {
     // One-shot mode injects into current open windows and exits cleanly.
     // Note: reload persistence (Ctrl+R) requires --watch so the CDP session stays attached.
     shutdown(0);
+    setTimeout(() => process.exit(0), 50);
     return;
   }
 
@@ -528,6 +647,7 @@ async function main() {
       if (consecutiveFailures >= 3 && sessions.size === 0) {
         console.log("[T3 Plugin Launcher] T3 Code closed; host exiting cleanly.");
         shutdown(0);
+        setTimeout(() => process.exit(0), 50);
         return;
       }
     }

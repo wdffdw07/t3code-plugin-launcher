@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+/**
+ * End-to-end mock CDP server smoke suite for BOTH:
+ *   - Windows native .NET CDP host (`T3 Plugin Launcher.exe --host --port <port>`)
+ *   - Cross-platform Node 22+ CDP host (`node host/host.mjs --port <port>`)
+ *
+ * Verifies:
+ *   1. Native host rejects unrelated Electron listener via TCP listener PID ownership check
+ *   2. Native host rejects loopback HTTP 302 redirects (AllowAutoRedirect = false)
+ *   3. Native host mixed target isolation, pinned-origin + top-frame guard,
+ *      eligible -> unrelated localhost navigation cleanup, and external -> eligible attachment
+ *   4. Node host rejects generic Electron endpoint with non-T3 pages (zero WS connects)
+ *   5. Node host mixed target isolation & pinned-origin runtime guard
+ */
+import http from "node:http";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const exePath = path.resolve(process.argv[2] || path.join(rootDir, "T3 Plugin Launcher.exe"));
+const nodeHostPath = path.join(rootDir, "host", "host.mjs");
+
+function sendWsText(socket, text) {
+  const data = Buffer.from(text, "utf8");
+  let header;
+  if (data.length < 126) {
+    header = Buffer.from([0x81, data.length]);
+  } else if (data.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(data.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(data.length), 2);
+  }
+  socket.write(Buffer.concat([header, data]));
+}
+
+function attachWsFrameParser(socket, onMessage) {
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskOff = off;
+      if (masked) off += 4;
+      if (buf.length < off + len) return;
+
+      const payload = Buffer.alloc(len);
+      for (let i = 0; i < len; i++) {
+        payload[i] = masked ? buf[off + i] ^ buf[maskOff + (i % 4)] : buf[off + i];
+      }
+      buf = buf.subarray(off + len);
+      if (opcode === 8) {
+        try {
+          socket.end();
+        } catch {}
+        return;
+      }
+      if (opcode === 1) {
+        onMessage(JSON.parse(payload.toString("utf8")));
+      }
+    }
+  });
+}
+
+function completeWsHandshake(req, socket) {
+  const key = req.headers["sec-websocket-key"];
+  const accept = crypto
+    .createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+  socket.write(
+    "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+}
+
+function runProcExpectExit(command, args, cwd, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, stdio: "ignore" });
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      reject(new Error(`Timeout waiting for exit (${command} ${args.join(" ")})`));
+    }, timeoutMs);
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+}
+
+// --- Test 1: Native host rejects unrelated Electron listener via TCP PID check ---
+async function testNativeUnrelatedElectronRejected() {
+  let wsConnected = false;
+  const server = http.createServer((req, res) => {
+    const port = server.address().port;
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/json/version") {
+      res.end(JSON.stringify({ Browser: "OtherElectronApp/1.0", "User-Agent": "Electron/35.0" }));
+    } else if (req.url === "/json/list") {
+      res.end(
+        JSON.stringify([
+          {
+            id: "OTHER_1",
+            type: "page",
+            title: "Other Local App",
+            url: "http://127.0.0.1:5173/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/OTHER_1`,
+          },
+        ])
+      );
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+  server.on("upgrade", () => {
+    wsConnected = true;
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const code = await runProcExpectExit(
+      exePath,
+      ["--host", "--port", String(port), "--t3-exe", "C:\\NonExistent\\T3 Code (Beta).exe"],
+      path.dirname(exePath)
+    );
+    if (code !== 2) {
+      throw new Error(`Expected exit code 2 (PORT_CONFLICT) for unrelated Electron app, got ${code}`);
+    }
+    if (wsConnected) {
+      throw new Error("Native host must not open WebSocket to unrelated Electron listener");
+    }
+    console.log("[smoke-hosts] PASS 1/5: Native host rejected unrelated Electron listener (exit 2, 0 WS)");
+  } finally {
+    server.close();
+  }
+}
+
+// --- Test 2: Native host rejects HTTP 302 redirect ---
+async function testNativeRedirectRejected() {
+  const server = http.createServer((req, res) => {
+    res.statusCode = 302;
+    res.setHeader("Location", "http://example.com/evil");
+    res.end();
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const code = await runProcExpectExit(
+      exePath,
+      ["--host", "--port", String(port), "--expected-pid", String(process.pid)],
+      path.dirname(exePath)
+    );
+    if (code !== 2) {
+      throw new Error(`Expected exit code 2 (PORT_CONFLICT) on HTTP 302 redirect, got ${code}`);
+    }
+    console.log("[smoke-hosts] PASS 2/5: Native host rejected loopback HTTP 302 redirect (exit 2)");
+  } finally {
+    server.close();
+  }
+}
+
+// --- Test 3: Native host mixed targets, pinned-origin guard, eligible->other-localhost & external->eligible navigation ---
+async function testNativeMixedTargetsAndNavigation() {
+  const socketsByTarget = new Map();
+  const connectedTargetIds = new Set();
+  const injectedByTarget = new Map();
+  let removedScriptCount = 0;
+  let capturedSource = "";
+
+  let targetsState = [
+    { id: "T3_MAIN", title: "T3 Code (Beta)", url: "http://127.0.0.1:3773/" },
+    { id: "EXT_DOCS", title: "External Docs", url: "https://example.com/docs" },
+    { id: "OTHER_LOCAL", title: "Vite Dev Server", url: "http://127.0.0.1:5173/" },
+    { id: "OTHER_APP", title: "Other Electron App", url: "app://other-app/" },
+    { id: "NAV_TAB", title: "Sign In", url: "https://accounts.example.com/login" },
+  ];
+
+  let onPhase1Done;
+  const phase1Done = new Promise((r) => (onPhase1Done = r));
+  let onPhase2Done;
+  const phase2Done = new Promise((r) => (onPhase2Done = r));
+  let onPhase3Done;
+  const phase3Done = new Promise((r) => (onPhase3Done = r));
+
+  const server = http.createServer((req, res) => {
+    const port = server.address().port;
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/json/version") {
+      res.end(JSON.stringify({ Browser: "T3 Code/0.1.13", "User-Agent": "Electron/35.0" }));
+    } else if (req.url === "/json/list") {
+      res.end(
+        JSON.stringify(
+          targetsState.map((t) => ({
+            id: t.id,
+            type: "page",
+            title: t.title,
+            url: t.url,
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${t.id}`,
+          }))
+        )
+      );
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+
+  server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {});
+    const targetId = req.url.split("/").pop();
+    connectedTargetIds.add(targetId);
+    socketsByTarget.set(targetId, socket);
+    completeWsHandshake(req, socket);
+
+    attachWsFrameParser(socket, (msg) => {
+      const target = targetsState.find((t) => t.id === targetId) || { url: "", title: "" };
+      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
+        sendWsText(
+          socket,
+          JSON.stringify({
+            id: msg.id,
+            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
+          })
+        );
+      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+        capturedSource = msg.params.source || "";
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `script_${targetId}` } }));
+      } else if (msg.method === "Page.removeScriptToEvaluateOnNewDocument") {
+        removedScriptCount += 1;
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: {} }));
+        if (targetId === "T3_MAIN") onPhase2Done();
+      } else if (msg.method === "Runtime.evaluate") {
+        injectedByTarget.set(targetId, (injectedByTarget.get(targetId) || 0) + 1);
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: "undefined" } } }));
+        if (targetId === "T3_MAIN") onPhase1Done();
+        if (targetId === "NAV_TAB") onPhase3Done();
+      } else {
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const child = spawn(
+    exePath,
+    ["--host", "--port", String(port), "--expected-pid", String(process.pid)],
+    { cwd: path.dirname(exePath), stdio: "ignore" }
+  );
+
+  const waitWithTimeout = (promise, label, ms = 7000) =>
+    Promise.race([
+      promise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout waiting for ${label}`)), ms)),
+    ]);
+
+  try {
+    await waitWithTimeout(phase1Done, "Phase 1 (mixed target injection)");
+    if (
+      connectedTargetIds.has("EXT_DOCS") ||
+      connectedTargetIds.has("OTHER_LOCAL") ||
+      connectedTargetIds.has("OTHER_APP") ||
+      connectedTargetIds.has("NAV_TAB")
+    ) {
+      throw new Error(`Native host attached to ineligible targets: ${JSON.stringify([...connectedTargetIds])}`);
+    }
+    if (!capturedSource.includes("window.top !== window.self") || !capturedSource.includes('"http://127.0.0.1:3773"')) {
+      throw new Error("Injected bundle is missing pinned-origin / top-frame runtime guard");
+    }
+
+    // Phase 2: Eligible T3 page navigates to ANOTHER LOCALHOST app (http://127.0.0.1:5173/)
+    targetsState[0] = { id: "T3_MAIN", title: "Other Local Dev App", url: "http://127.0.0.1:5173/" };
+    const mainSocket = socketsByTarget.get("T3_MAIN");
+    sendWsText(
+      mainSocket,
+      JSON.stringify({
+        method: "Page.frameNavigated",
+        params: { frame: { id: "MAIN_FRAME", url: "http://127.0.0.1:5173/" } },
+      })
+    );
+    await waitWithTimeout(phase2Done, "Phase 2 (eligible -> unrelated localhost script removal)");
+    if (removedScriptCount < 1) {
+      throw new Error("Expected Page.removeScriptToEvaluateOnNewDocument after navigating to unrelated localhost origin");
+    }
+
+    // Phase 3: External -> Eligible navigation on NAV_TAB (using app://t3code/ to also verify custom-scheme guard!)
+    targetsState[4] = { id: "NAV_TAB", title: "T3 Code (Beta)", url: "app://t3code/index.html" };
+    await waitWithTimeout(phase3Done, "Phase 3 (external -> eligible app://t3code injection)");
+    if ((injectedByTarget.get("NAV_TAB") || 0) < 1) {
+      throw new Error("Expected NAV_TAB to be injected after navigating from external to eligible app://t3code URL");
+    }
+    if (!capturedSource.includes("location.protocol") || !capturedSource.includes("location.host") || !capturedSource.includes('"app://t3code"')) {
+      throw new Error("app:// target bundle must guard using protocol+host rather than location.origin");
+    }
+    console.log(
+      `[smoke-hosts] PASS 3/5: Native host mixed targets, pinned origin ("http://127.0.0.1:3773"), T3->other-localhost cleanup & external->T3 attachment verified`
+    );
+  } finally {
+    try {
+      child.kill();
+    } catch {}
+    for (const s of socketsByTarget.values()) {
+      try {
+        s.destroy();
+      } catch {}
+    }
+    server.close();
+  }
+}
+
+// --- Test 4: Node host rejects generic Electron endpoint with non-T3 pages ---
+async function testNodeHostRejectsGenericElectron() {
+  let wsConnected = false;
+  const server = http.createServer((req, res) => {
+    const port = server.address().port;
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/json/version") {
+      res.end(JSON.stringify({ Browser: "OtherElectronApp/1.0", "User-Agent": "Electron/35.0" }));
+    } else if (req.url === "/json/list") {
+      res.end(
+        JSON.stringify([
+          {
+            id: "OTHER_LOCAL_1",
+            type: "page",
+            title: "Other Local App",
+            url: "http://127.0.0.1:5173/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/OTHER_LOCAL_1`,
+          },
+          {
+            id: "OTHER_APP_1",
+            type: "page",
+            title: "Other Electron App",
+            url: "app://other-app/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/OTHER_APP_1`,
+          },
+        ])
+      );
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+  server.on("upgrade", () => {
+    wsConnected = true;
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const code = await runProcExpectExit(
+      process.execPath,
+      [nodeHostPath, "--port", String(port), "--timeout", "4000"],
+      rootDir
+    );
+    if (code === 0) {
+      throw new Error("Node host must reject generic Electron endpoint with non-T3 pages");
+    }
+    if (wsConnected) {
+      throw new Error("Node host must not open WebSocket to generic non-T3 Electron endpoint");
+    }
+    console.log("[smoke-hosts] PASS 4/5: Node host rejected generic Electron listener (0 WS)");
+  } finally {
+    server.close();
+  }
+}
+
+// --- Test 5: Node host mixed target isolation & pinned-origin runtime guard ---
+async function testNodeHostMixedTargets() {
+  const connectedIds = new Set();
+  const sockets = [];
+  let capturedSource = "";
+
+  const targets = [
+    { id: "T3_MAIN", title: "T3 Code (Beta)", url: "app://t3code/index.html" },
+    { id: "OTHER_LOCAL", title: "Vite Dev Server", url: "http://127.0.0.1:5173/" },
+    { id: "OTHER_APP", title: "Other Electron App", url: "app://other-app/" },
+    { id: "EXT_PAGE", title: "External", url: "https://example.com/" },
+  ];
+
+  const server = http.createServer((req, res) => {
+    const port = server.address().port;
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/json/version") {
+      res.end(JSON.stringify({ Browser: "T3 Code/0.1.13", "User-Agent": "Electron/35.0" }));
+    } else if (req.url === "/json/list") {
+      res.end(
+        JSON.stringify(
+          targets.map((t) => ({
+            id: t.id,
+            type: "page",
+            title: t.title,
+            url: t.url,
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${t.id}`,
+          }))
+        )
+      );
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+
+  server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {});
+    sockets.push(socket);
+    const targetId = req.url.split("/").pop();
+    connectedIds.add(targetId);
+    completeWsHandshake(req, socket);
+
+    attachWsFrameParser(socket, (msg) => {
+      const target = targets.find((t) => t.id === targetId) || { url: "", title: "" };
+      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
+        sendWsText(
+          socket,
+          JSON.stringify({
+            id: msg.id,
+            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
+          })
+        );
+      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+        capturedSource = msg.params.source || "";
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `node_${targetId}` } }));
+      } else if (msg.method === "Runtime.evaluate") {
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: "undefined" } } }));
+      } else {
+        sendWsText(socket, JSON.stringify({ id: msg.id, result: {} }));
+      }
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const code = await runProcExpectExit(
+      process.execPath,
+      [nodeHostPath, "--port", String(port), "--timeout", "5000"],
+      rootDir
+    );
+    if (code !== 0) {
+      throw new Error(`Node host exited with ${code} on valid mixed targets`);
+    }
+    if (connectedIds.size !== 1 || !connectedIds.has("T3_MAIN")) {
+      throw new Error(`Node host connected to unexpected targets: ${JSON.stringify([...connectedIds])}`);
+    }
+    if (
+      !capturedSource.includes("window.top !== window.self") ||
+      !capturedSource.includes("location.protocol") ||
+      !capturedSource.includes("location.host") ||
+      !capturedSource.includes('"app://t3code"')
+    ) {
+      throw new Error("Node host app:// bundle missing protocol+host / top-frame runtime guard");
+    }
+    console.log("[smoke-hosts] PASS 5/5: Node host mixed target isolation & pinned-origin guard verified");
+  } finally {
+    for (const s of sockets) {
+      try {
+        s.destroy();
+      } catch {}
+    }
+    server.close();
+  }
+}
+
+await testNativeUnrelatedElectronRejected();
+await testNativeRedirectRejected();
+await testNativeMixedTargetsAndNavigation();
+await testNodeHostRejectsGenericElectron();
+await testNodeHostMixedTargets();
+console.log("[smoke-hosts] ALL NATIVE & NODE CDP HOST SECURITY TESTS PASSED.");
