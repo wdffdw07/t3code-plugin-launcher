@@ -1,0 +1,26 @@
+{
+  "name": "t3-code-plus",
+  "version": "1.0.0",
+  "description": "Non-invasive plugin manager, highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay for T3 Code.",
+  "license": "MIT",
+  "private": false,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node host/host.mjs --watch",
+    "build:web": "node scripts/build-web.mjs",
+    "build:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File ./launcher/build-launcher.ps1",
+    "check": "node scripts/check.mjs"
+  },
+  "keywords": [
+    "t3code",
+    "t3-code",
+    "plugins",
+    "side-chat",
+    "electron",
+    "cdp",
+    "userscript",
+    "chrome-extension"
+  ]
+}

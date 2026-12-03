@@ -1,0 +1,20 @@
+// 把此文件复制并改名为 xxx.js（去掉 .disabled 后缀）即可被插件管理器自动识别加载。
+(() => {
+  "use strict";
+
+  window.T3PM?.register({
+    id: "my-custom-plugin",
+    name: "示例自定义插件",
+    version: "0.1.0",
+    description: "这是一个最小插件模板，支持即时开关与热重载。",
+    file: "plugins/my-custom-plugin.js",
+    defaultEnabled: false,
+    mount(ctx) {
+      ctx.toast("示例插件已启动！");
+      // 返回清理函数：在插件管理器里关闭开关或热重载时自动调用
+      return () => {
+        console.info("[my-custom-plugin] unmounted");
+      };
+    },
+  });
+})();

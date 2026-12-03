@@ -1,0 +1,74 @@
+name: Build & Release T3 Code Plus
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify committed web bundles are up to date
+        shell: pwsh
+        run: |
+          npm run build:web
+          git diff --ignore-cr-at-eol --exit-code -- web/
+
+      - name: Run syntax, manifest & integrity checks
+        run: npm run check
+
+      - name: Compile Windows launcher (T3 Plus.exe)
+        shell: pwsh
+        run: |
+          & ./launcher/build-launcher.ps1
+          if (-not (Test-Path "./T3 Plus.exe")) { throw "T3 Plus.exe was not built" }
+
+      - name: Package & smoke-test portable Windows zip
+        shell: pwsh
+        run: |
+          $stage = "dist/t3-code-plus"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "T3 Plus.exe", "LICENSE", "README.md", "package.json" $stage/
+          Copy-Item -Recurse runtime, plugins, host, assets, launcher, web, scripts, demo $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath dist/T3-Code-Plus-win-x64.zip -Force
+
+          # Smoke-test the extracted portable archive
+          $verifyDir = "dist/smoke-verify"
+          Expand-Archive -Path dist/T3-Code-Plus-win-x64.zip -DestinationPath $verifyDir -Force
+          Push-Location $verifyDir
+          npm run check
+          if ($LASTEXITCODE -ne 0) { throw "Portable archive smoke check failed" }
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: T3-Code-Plus-win-x64
+          path: dist/T3-Code-Plus-win-x64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: T3-Code-Plus-win-x64
+          path: dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/T3-Code-Plus-win-x64.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,0 +1,14 @@
+# Compiled binaries & release archives (built by launcher/build-launcher.ps1 or GitHub Actions)
+/*.exe
+dist/
+*.zip
+*.lnk
+
+# Local optional overrides
+t3-plus.config.json
+
+# OS / Editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+node_modules/

@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>T3 Code 全屏蒙版启动动画 Demo</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+    color: var(--foreground, #f2f3f5);
+  }
+
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Style selector cards */
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 580px) {
+    .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  .tab {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    padding: 10px 12px;
+    border-radius: var(--radius, 10px);
+    border: 1px solid var(--border, rgba(128,128,128,0.24));
+    background: var(--card, rgba(255,255,255,0.03));
+    color: var(--foreground, inherit);
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+  }
+  .tab:hover {
+    border-color: var(--ring, rgba(255,255,255,0.42));
+    background: var(--secondary, rgba(255,255,255,0.06));
+  }
+  .tab:active { transform: scale(0.985); }
+  .tab[aria-selected="true"] {
+    border-color: var(--primary, #ffffff);
+    background: var(--secondary, rgba(255,255,255,0.1));
+  }
+  .tab-name { font-size: 12.5px; font-weight: 600; line-height: 1.25; }
+  .tab-ref { font-size: 10.5px; color: var(--muted-foreground, rgba(180,185,198,0.85)); line-height: 1.25; }
+
+  /* Realistic Mock T3 Code Window Frame */
+  .t3-window {
+    position: relative;
+    height: 360px;
+    border-radius: var(--radius, 12px);
+    border: 1px solid var(--border, rgba(128,128,128,0.28));
+    overflow: hidden;
+    background: #111216;
+    user-select: none;
+  }
+
+  /* Underlying T3 Code workspace (subtle zoom-in when mask fades out!) */
+  .t3-app {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-columns: 168px 1fr;
+    background: #111216;
+    color: #e6e8ee;
+    transform: scale(0.982);
+    transition: transform 0.65s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .t3-app.revealed {
+    transform: scale(1);
+  }
+
+  .mock-sidebar {
+    background: #16181e;
+    border-right: 1px solid rgba(255,255,255,0.07);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mock-brand {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f4f5f8;
+    padding: 2px 4px 8px;
+  }
+  .mock-brand-sub { color: rgba(255,255,255,0.45); font-weight: 400; }
+  .mock-thread {
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    color: rgba(226,232,240,0.68);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mock-thread.active {
+    background: rgba(255,255,255,0.08);
+    color: #f8fafc;
+    font-weight: 500;
+  }
+  .mock-sidebar-foot {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+    color: rgba(226,232,240,0.45);
+    font-size: 11px;
+  }
+
+  .mock-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .mock-header {
+    height: 38px;
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: rgba(244,245,248,0.88);
+  }
+  .mock-chat {
+    flex: 1;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow: hidden;
+  }
+  .mock-bubble-user {
+    align-self: flex-end;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.07);
+    padding: 7px 12px;
+    border-radius: 12px;
+    font-size: 11.5px;
+    color: #f1f5f9;
+  }
+  .mock-msg-ai {
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: rgba(226,232,240,0.82);
+    max-width: 460px;
+  }
+  .mock-math {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(255,255,255,0.035);
+    border: 1px solid rgba(255,255,255,0.07);
+    font-family: "Cambria Math", Georgia, serif;
+    font-style: italic;
+    font-size: 13px;
+    color: #f8fafc;
+    text-align: center;
+  }
+  .mock-composer {
+    margin: 0 18px 14px;
+    height: 44px;
+    border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.1);
+    background: rgba(255,255,255,0.04);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: rgba(226,232,240,0.38);
+  }
+  .mock-send-dot {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.12);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #f8fafc;
+    font-size: 11px;
+  }
+
+  /* Replay button floating cleanly after reveal */
+  .top-replay {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    z-index: 40;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(17,18,22,0.78);
+    color: #f4f5f8;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+  .top-replay:hover {
+    background: rgba(40,44,54,0.92);
+    border-color: rgba(255,255,255,0.34);
+  }
+
+  /* =========================================================
+     OVERLAY MOUNT (covers the ENTIRE T3 Code window!)
+     ========================================================= */
+  #overlay-mount {
+    position: absolute;
+    inset: 0;
+    z-index: 25;
+    pointer-events: none;
+  }
+
+  .mask-base {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: auto;
+    overflow: hidden;
+  }
+
+  .skip-hint {
+    position: absolute;
+    right: 14px;
+    bottom: 12px;
+    font-size: 10.5px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    color: rgba(255,255,255,0.36);
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08);
+    background: rgba(255,255,255,0.03);
+    cursor: pointer;
+    transition: color 0.14s ease, border-color 0.14s ease;
+  }
+  .skip-hint:hover {
+    color: rgba(255,255,255,0.85);
+    border-color: rgba(255,255,255,0.22);
+  }
+
+  /* ----- STYLE A: Frosted Glass Vector Trace -> De-blur Dissolve ----- */
+  .mask-a {
+    background: rgba(10, 11, 15, 0.74);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    transition: opacity 0.6s cubic-bezier(0.16, 1, 0.3, 1),
+                backdrop-filter 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .mask-a.leaving {
+    opacity: 0;
+    backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
+    pointer-events: none;
+  }
+  .mask-a .logo-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    transition: transform 0.5s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.4s ease;
+  }
+  .mask-a.leaving .logo-box {
+    transform: scale(1.06);
+    opacity: 0;
+  }
+  .a-stroke {
+    fill: transparent;
+    stroke: rgba(255,255,255,0.95);
+    stroke-width: 10;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-dasharray: 1200;
+    stroke-dashoffset: 1050;
+    animation: a-draw 0.82s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  .a-stroke.s2 { animation-delay: 0.12s; }
+  .a-stroke.s3 { animation-delay: 0.28s; stroke: #cbd5e1; }
+  @keyframes a-draw { to { stroke-dashoffset: 0; } }
+
+  .a-fill {
+    opacity: 0;
+    animation: fade-in 0.5s cubic-bezier(0.16, 1, 0.3, 1) 0.52s forwards;
+  }
+  @keyframes fade-in { to { opacity: 1; } }
+
+  .a-sheen {
+    opacity: 0;
+    animation: sheen-move 0.72s cubic-bezier(0.25, 0.1, 0.25, 1) 0.92s forwards;
+  }
+  @keyframes sheen-move {
+    0% { opacity: 0; transform: translateX(-260px); }
+    30% { opacity: 0.9; }
+    100% { opacity: 0; transform: translateX(320px); }
+  }
+
+  .sub-whisper {
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(244,245,248,0.55);
+    opacity: 0;
+    transform: translateY(6px);
+    animation: rise-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) 0.45s forwards;
+  }
+  @keyframes rise-in { to { opacity: 1; transform: translateY(0); } }
+
+  /* ----- STYLE B: DSH Scanline + Orbital Rings + Horizontal Bars (dsh-startup-animation inspired) ----- */
+  .mask-b {
+    background: radial-gradient(circle at 50% 50%, #151822 0%, #090a0e 72%);
+    transition: opacity 0.58s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .mask-b.leaving {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .b-scanline {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    left: -10%;
+    background: linear-gradient(180deg, transparent, rgba(255,255,255,0.85), transparent);
+    box-shadow: 0 0 22px 4px rgba(226,232,240,0.45);
+    animation: b-scan 0.9s cubic-bezier(0.4, 0, 0.2, 1) 0.08s forwards;
+  }
+  @keyframes b-scan {
+    0% { left: -5%; opacity: 0; }
+    15% { opacity: 1; }
+    85% { opacity: 0.9; }
+    100% { left: 105%; opacity: 0; }
+  }
+
+  .b-ring {
+    position: absolute;
+    width: 176px;
+    height: 176px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.14);
+    opacity: 0;
+    transform: scale(0.72) rotate(-40deg);
+    animation: b-ring-in 1.0s cubic-bezier(0.16, 1, 0.3, 1) 0.25s forwards;
+  }
+  .b-ring::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: 50%;
+    border: 1.5px solid transparent;
+    border-top-color: rgba(255,255,255,0.75);
+    border-right-color: rgba(203,213,225,0.35);
+    animation: spin-slow 2.6s linear infinite;
+  }
+  .b-ring.outer {
+    width: 228px;
+    height: 228px;
+    border-style: dashed;
+    border-color: rgba(255,255,255,0.09);
+    animation-delay: 0.36s;
+  }
+  .b-ring.outer::before { display: none; }
+  @keyframes b-ring-in {
+    to { opacity: 1; transform: scale(1) rotate(0deg); }
+  }
+  @keyframes spin-slow { to { transform: rotate(360deg); } }
+
+  .b-bars {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    align-items: center;
+    pointer-events: none;
+  }
+  .b-bar {
+    height: 1px;
+    width: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.28), transparent);
+    animation: b-bar-expand 0.75s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  .b-bar:nth-child(1) { animation-delay: 0.42s; --target-w: 74%; }
+  .b-bar:nth-child(2) { animation-delay: 0.52s; --target-w: 52%; }
+  .b-bar:nth-child(3) { animation-delay: 0.62s; --target-w: 66%; }
+  @keyframes b-bar-expand {
+    0% { width: 0; opacity: 0; }
+    35% { opacity: 1; }
+    100% { width: var(--target-w); opacity: 0.45; }
+  }
+
+  .b-logo-focus {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    opacity: 0;
+    filter: blur(14px);
+    transform: scale(1.12);
+    animation: b-sharpen 0.72s cubic-bezier(0.16, 1, 0.3, 1) 0.22s forwards;
+  }
+  @keyframes b-sharpen {
+    to { opacity: 1; filter: blur(0); transform: scale(1); }
+  }
+
+  /* ----- STYLE C: Harness OS Technical Archive + Upward Glass Curtain ----- */
+  .mask-c {
+    background: #0a0b0f;
+    transition: transform 0.62s cubic-bezier(0.76, 0, 0.24, 1), opacity 0.45s ease;
+  }
+  .mask-c.leaving {
+    transform: translateY(-100%);
+    opacity: 0.92;
+    pointer-events: none;
+  }
+  .c-frame {
+    position: absolute;
+    inset: 18px;
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 6px;
+    pointer-events: none;
+  }
+  .c-corner {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-color: rgba(255,255,255,0.48);
+    border-style: solid;
+  }
+  .c-corner.tl { top: -1px; left: -1px; border-width: 1.5px 0 0 1.5px; }
+  .c-corner.tr { top: -1px; right: -1px; border-width: 1.5px 1.5px 0 0; }
+  .c-corner.bl { bottom: -1px; left: -1px; border-width: 0 0 1.5px 1.5px; }
+  .c-corner.br { bottom: -1px; right: -1px; border-width: 0 1.5px 1.5px 0; }
+
+  .c-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+  }
+  .c-part-t {
+    opacity: 0;
+    transform: translateX(-28px);
+    animation: c-snap 0.48s cubic-bezier(0.16, 1, 0.3, 1) 0.08s forwards;
+  }
+  .c-part-3 {
+    opacity: 0;
+    transform: translateY(28px);
+    animation: c-snap 0.48s cubic-bezier(0.16, 1, 0.3, 1) 0.18s forwards;
+  }
+  .c-part-p {
+    opacity: 0;
+    transform: translate(22px, -22px) rotate(-90deg) scale(0.5);
+    transform-origin: 425px 145px;
+    animation: c-snap-plus 0.56s cubic-bezier(0.22, 1.24, 0.36, 1) 0.32s forwards;
+  }
+  @keyframes c-snap { to { opacity: 1; transform: translate(0, 0); } }
+  @keyframes c-snap-plus { to { opacity: 1; transform: translate(0, 0) rotate(0deg) scale(1); } }
+
+  .c-logs {
+    display: flex;
+    gap: 14px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 10.5px;
+    color: rgba(226,232,240,0.58);
+  }
+  .c-log-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    opacity: 0;
+    transform: translateY(4px);
+    animation: rise-in 0.32s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  .c-log-item:nth-child(1) { animation-delay: 0.46s; }
+  .c-log-item:nth-child(2) { animation-delay: 0.68s; }
+  .c-log-item:nth-child(3) { animation-delay: 0.90s; }
+  .c-ok { color: #34d399; }
+
+  /* ----- STYLE D: Radial Iris Dissolve (Cinema / Arc / Claude Minimal) ----- */
+  .mask-d {
+    background: #0b0c10;
+    clip-path: circle(100% at 50% 50%);
+    transition: opacity 0.55s cubic-bezier(0.16, 1, 0.3, 1),
+                transform 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .mask-d.leaving {
+    opacity: 0;
+    transform: scale(1.04);
+    pointer-events: none;
+  }
+  .d-ripple {
+    position: absolute;
+    width: 112px;
+    height: 112px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.45);
+    opacity: 0;
+    animation: d-ripple-out 1.35s cubic-bezier(0.16, 1, 0.3, 1) 0.12s forwards;
+  }
+  .d-ripple.r2 {
+    animation-delay: 0.34s;
+    border-color: rgba(255,255,255,0.22);
+  }
+  @keyframes d-ripple-out {
+    0% { opacity: 0; transform: scale(0.5); }
+    22% { opacity: 0.72; }
+    100% { opacity: 0; transform: scale(2.6); }
+  }
+  .d-logo {
+    position: relative;
+    z-index: 2;
+    opacity: 0;
+    filter: blur(16px);
+    transform: scale(1.18);
+    animation: b-sharpen 0.72s cubic-bezier(0.16, 1, 0.3, 1) 0.08s forwards;
+  }
+
+  /* Bottom caption bar */
+  .meta-card {
+    padding: 12px 16px;
+    border-radius: var(--radius, 10px);
+    border: 1px solid var(--border, rgba(128,128,128,0.22));
+    background: var(--card, rgba(255,255,255,0.03));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .meta-desc {
+    font-size: 12.5px;
+    line-height: 1.5;
+    margin: 0;
+    color: var(--foreground, inherit);
+  }
+  .meta-tag {
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    color: var(--muted-foreground, rgba(180,185,198,0.85));
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="tabs" role="tablist" aria-label="T3 全屏蒙版启动动画方案">
+    <button class="tab" role="tab" data-demo="a" aria-selected="true">
+      <span class="tab-name">A · 雾化笔迹淡出</span>
+      <span class="tab-ref">最像 T3 原生 · 毛玻璃解虚</span>
+    </button>
+    <button class="tab" role="tab" data-demo="b" aria-selected="false">
+      <span class="tab-name">B · DSH 扫描光轨</span>
+      <span class="tab-ref">致敬 dsh-startup-animation</span>
+    </button>
+    <button class="tab" role="tab" data-demo="c" aria-selected="false">
+      <span class="tab-name">C · 档案拉幕启航</span>
+      <span class="tab-ref">致敬 dsh-harness-os · 模块拼合</span>
+    </button>
+    <button class="tab" role="tab" data-demo="d" aria-selected="false">
+      <span class="tab-name">D · 电影光圈对焦</span>
+      <span class="tab-ref">极简零噪点 · 柔焦锐化溶解</span>
+    </button>
+  </div>
+
+  <!-- Simulated Real T3 Code Window with Full-Window Startup Mask On Top -->
+  <div class="t3-window">
+    <button class="top-replay" id="btn-replay" type="button">↻ 重播开机蒙版</button>
+
+    <div class="t3-app" id="t3-app">
+      <aside class="mock-sidebar">
+        <div class="mock-brand"><span>T3</span><span class="mock-brand-sub">Code</span></div>
+        <div class="mock-thread active">MA2508 多元微积分笔记</div>
+        <div class="mock-thread">T3 插件与启动动画</div>
+        <div class="mock-thread">Gradient & Jacobian 推导</div>
+        <div class="mock-sidebar-foot">
+          <span>⚙ 设置</span>
+          <span>🧩 插件 3/3</span>
+        </div>
+      </aside>
+      <main class="mock-main">
+        <div class="mock-header">
+          <span>MA2508 多元微积分笔记</span>
+          <span style="opacity:0.45;font-size:11px;">Side Chat · Plugins</span>
+        </div>
+        <div class="mock-chat">
+          <div class="mock-bubble-user">帮我推导一下极坐标下的二重积分雅可比行列式</div>
+          <div class="mock-msg-ai">
+            由坐标变换 x = r cos θ, y = r sin θ，计算偏导矩阵的行列式即可得到面积微元缩放因子：
+            <div class="mock-math">∂(x, y) / ∂(r, θ) = r cos²θ + r sin²θ = r  ⇒  dA = r dr dθ</div>
+          </div>
+        </div>
+        <div class="mock-composer">
+          <span>输入问题，或输入 /side 开启侧边追问…</span>
+          <span class="mock-send-dot">↑</span>
+        </div>
+      </main>
+    </div>
+
+    <div id="overlay-mount"></div>
+  </div>
+
+  <div class="meta-card">
+    <p class="meta-desc" id="meta-desc"></p>
+    <span class="meta-tag" id="meta-tag"></span>
+  </div>
+</div>
+
+<script>
+(() => {
+  const PATH_T = "M 42,144 L 352,144 Q 360,144 360,152 L 360,194 Q 360,202 352,202 L 172,202 L 172,402 Q 172,410 164,410 L 122,410 Q 114,410 114,402 L 114,202 L 42,202 Q 34,202 34,194 L 34,152 Q 34,144 42,144 Z";
+  const PATH_3 = "M 204,218 L 342,218 C 386,218 408,240 408,268 C 408,290 394,304 374,312 C 398,320 412,338 412,364 C 412,396 386,410 342,410 L 204,410 Q 196,410 196,402 L 196,364 Q 196,356 204,356 L 332,356 C 346,356 352,350 352,340 C 352,330 346,324 332,324 L 244,324 Q 236,324 236,316 L 236,286 Q 236,278 244,278 L 330,278 C 342,278 348,272 348,264 C 348,256 342,250 330,250 L 204,250 Q 196,250 196,242 L 196,226 Q 196,218 204,218 Z";
+  const PATH_PLUS = "M 412,92 L 438,92 Q 444,92 444,98 L 444,126 L 472,126 Q 478,126 478,132 L 478,158 Q 478,164 472,164 L 444,164 L 444,192 Q 444,198 438,198 L 412,198 Q 406,198 406,192 L 406,164 L 378,164 Q 372,164 372,158 L 372,132 Q 372,126 378,126 L 406,126 L 406,98 Q 406,92 412,92 Z";
+
+  const DEFS = `
+    <defs>
+      <linearGradient id="p1" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#ffffff"/>
+        <stop offset="100%" stop-color="#dfe5ef"/>
+      </linearGradient>
+      <linearGradient id="p2" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#eef2f9"/>
+        <stop offset="100%" stop-color="#cbd5e1"/>
+      </linearGradient>
+      <linearGradient id="sh" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="rgba(255,255,255,0)"/>
+        <stop offset="50%" stop-color="rgba(255,255,255,0.92)"/>
+        <stop offset="100%" stop-color="rgba(255,255,255,0)"/>
+      </linearGradient>
+      <clipPath id="lc"><path d="${PATH_T}"/><path d="${PATH_3}"/><path d="${PATH_PLUS}"/></clipPath>
+    </defs>
+  `;
+
+  const DEMOS = {
+    a: {
+      holdMs: 1650,
+      desc: "整层暗色毛玻璃直接蒙在 T3 Code 窗口上：白色 T3+ 先用细线勾勒轮廓再填实扫光，加载完成后整层磨砂同步退雾淡出、底层 T3 界面微微推近浮现——最像官方原生开机动画。",
+      tag: "插件形式直注 T3 窗口 · 120fps 矢量无模糊",
+      render: () => `
+        <div class="mask-base mask-a" id="active-mask">
+          <div class="logo-box">
+            <svg width="88" height="88" viewBox="0 0 512 512">
+              ${DEFS}
+              <g class="a-fill">
+                <path d="${PATH_T}" fill="url(#p1)"/>
+                <path d="${PATH_3}" fill="url(#p1)"/>
+                <path d="${PATH_PLUS}" fill="url(#p2)"/>
+                <g clip-path="url(#lc)">
+                  <rect class="a-sheen" x="0" y="0" width="160" height="512" fill="url(#sh)" transform="skewX(-22)"/>
+                </g>
+              </g>
+              <path class="a-stroke" d="${PATH_T}"/>
+              <path class="a-stroke s2" d="${PATH_3}"/>
+              <path class="a-stroke s3" d="${PATH_PLUS}"/>
+            </svg>
+            <span class="sub-whisper">T3 Code Workspace</span>
+          </div>
+          <button class="skip-hint" type="button" id="skip-btn">ESC 跳过</button>
+        </div>
+      `
+    },
+    b: {
+      holdMs: 1850,
+      desc: "还原 DSH 社区热门的 dsh-startup-animation 节奏：竖向光束扫描 → 环形光轨旋转锁定 → 三道微光横幅展开 → 白色 T3+ 从柔焦瞬间锐化，随后整屏交叉溶解淡入 T3 主界面。",
+      tag: "致敬 DSH 社区爆款 · 支持随时点击/ESC 跳过",
+      render: () => `
+        <div class="mask-base mask-b" id="active-mask">
+          <div class="b-scanline"></div>
+          <div class="b-ring"></div>
+          <div class="b-ring outer"></div>
+          <div class="b-bars">
+            <div class="b-bar"></div>
+            <div class="b-bar"></div>
+            <div class="b-bar"></div>
+          </div>
+          <div class="b-logo-focus">
+            <svg width="82" height="82" viewBox="0 0 512 512">
+              ${DEFS}
+              <path d="${PATH_T}" fill="url(#p1)"/>
+              <path d="${PATH_3}" fill="url(#p1)"/>
+              <path d="${PATH_PLUS}" fill="url(#p2)"/>
+            </svg>
+            <span class="sub-whisper">Initializing T3 · Plugins Ready</span>
+          </div>
+          <button class="skip-hint" type="button" id="skip-btn">ESC 跳过</button>
+        </div>
+      `
+    },
+    c: {
+      holdMs: 1750,
+      desc: "参考 DSH Harness OS 技术档案风：四角精密刻度框 + T / 3 / + 模块磁吸拼合（右上角「+」旋转 90° 扣入）+ 三项极简自检逐一亮绿，就绪后整块黑幕丝滑向上拉幕揭开 T3 界面。",
+      tag: "向上拉幕揭开 · 极客工程秩序感",
+      render: () => `
+        <div class="mask-base mask-c" id="active-mask">
+          <div class="c-frame">
+            <span class="c-corner tl"></span><span class="c-corner tr"></span>
+            <span class="c-corner bl"></span><span class="c-corner br"></span>
+          </div>
+          <div class="c-content">
+            <svg width="86" height="86" viewBox="0 0 512 512">
+              ${DEFS}
+              <path class="c-part-t" d="${PATH_T}" fill="url(#p1)"/>
+              <path class="c-part-3" d="${PATH_3}" fill="url(#p1)"/>
+              <path class="c-part-p" d="${PATH_PLUS}" fill="url(#p2)"/>
+            </svg>
+            <div class="c-logs">
+              <span class="c-log-item"><span class="c-ok">●</span> CORE</span>
+              <span class="c-log-item"><span class="c-ok">●</span> SIDE-ASK</span>
+              <span class="c-log-item"><span class="c-ok">●</span> MATH</span>
+            </div>
+          </div>
+          <button class="skip-hint" type="button" id="skip-btn">ESC 跳过</button>
+        </div>
+      `
+    },
+    d: {
+      holdMs: 1600,
+      desc: "极致减法（Claude / Arc 风格）：纯黑蒙版上两圈极细白色光环扩散，白色 T3+ 如镜头对焦般从虚化瞬间锐化定格，随后整层轻柔放大淡出，露出下方 T3 工作区。",
+      tag: "最克制耐看 · 每天开十次也不腻",
+      render: () => `
+        <div class="mask-base mask-d" id="active-mask">
+          <div class="d-ripple"></div>
+          <div class="d-ripple r2"></div>
+          <svg class="d-logo" width="88" height="88" viewBox="0 0 512 512">
+            ${DEFS}
+            <path d="${PATH_T}" fill="url(#p1)"/>
+            <path d="${PATH_3}" fill="url(#p1)"/>
+            <path d="${PATH_PLUS}" fill="url(#p2)"/>
+          </svg>
+          <button class="skip-hint" type="button" id="skip-btn">ESC 跳过</button>
+        </div>
+      `
+    }
+  };
+
+  const mount = document.getElementById("overlay-mount");
+  const t3App = document.getElementById("t3-app");
+  const metaDesc = document.getElementById("meta-desc");
+  const metaTag = document.getElementById("meta-tag");
+  const tabs = document.querySelectorAll(".tab");
+  const btnReplay = document.getElementById("btn-replay");
+
+  let active = "a";
+  let leaveTimer = null;
+  let cleanupTimer = null;
+
+  function dismissMask() {
+    const mask = document.getElementById("active-mask");
+    if (mask) mask.classList.add("leaving");
+    t3App.classList.add("revealed");
+    if (leaveTimer) clearTimeout(leaveTimer);
+    if (cleanupTimer) clearTimeout(cleanupTimer);
+    cleanupTimer = setTimeout(() => {
+      mount.innerHTML = "";
+    }, 680);
+  }
+
+  function play(key) {
+    active = key;
+    if (leaveTimer) clearTimeout(leaveTimer);
+    if (cleanupTimer) clearTimeout(cleanupTimer);
+
+    const cfg = DEMOS[key];
+    for (const t of tabs) t.setAttribute("aria-selected", String(t.dataset.demo === key));
+    metaDesc.textContent = cfg.desc;
+    metaTag.textContent = cfg.tag;
+
+    t3App.classList.remove("revealed");
+    mount.innerHTML = "";
+    void mount.offsetWidth;
+    mount.innerHTML = cfg.render();
+
+    const skipBtn = document.getElementById("skip-btn");
+    if (skipBtn) skipBtn.addEventListener("click", dismissMask);
+
+    leaveTimer = setTimeout(dismissMask, cfg.holdMs);
+  }
+
+  for (const t of tabs) {
+    t.addEventListener("click", () => play(t.dataset.demo));
+  }
+  btnReplay.addEventListener("click", () => play(active));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dismissMask();
+  });
+
+  play("a");
+})();
+</script>
+</body>
+</html>
