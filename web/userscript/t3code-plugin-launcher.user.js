@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         T3 Code Plus
-// @namespace    https://github.com/wdffdw07/t3-code-plus
+// @name         T3 Code Plugin Launcher
+// @namespace    https://github.com/wdffdw07/t3code-plugin-launcher
 // @version      1.0.0
 // @description  Non-invasive plugin manager for T3 Code: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.
 // @match        http://localhost:*/*
@@ -33,7 +33,7 @@
     if (window.__t3CodePlusWebBooted) return;
     window.__t3CodePlusWebBooted = true;
     window.__t3CodePlusMode = "web";
-    /* === T3 Code Plus Plugin Manager Runtime === */
+    /* === T3 Code Plugin Launcher Runtime === */
     (() => {
       "use strict";
     

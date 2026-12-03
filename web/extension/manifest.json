@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "T3 Code Plus",
+  "name": "T3 Code Plugin Launcher",
   "version": "1.0.0",
-  "description": "Plugin manager for T3 Code Web UI: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.",
+  "description": "Non-invasive plugin manager for T3 Code Web UI: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.",
   "content_scripts": [
     {
       "matches": [

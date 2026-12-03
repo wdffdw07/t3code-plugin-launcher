@@ -10,7 +10,7 @@ $csSrc = Join-Path $scriptDir "Launcher.cs"
 $icoPath = Join-Path $rootDir "assets\icon.ico"
 
 if (-not $OutPath) {
-  $OutPath = Join-Path $rootDir "T3 Plus.exe"
+  $OutPath = Join-Path $rootDir "T3 Plugin Launcher.exe"
 }
 
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -47,4 +47,4 @@ if ($LASTEXITCODE -ne 0) {
   exit $LASTEXITCODE
 }
 
-Write-Host "[T3 Code Plus] Built launcher: $OutPath" -ForegroundColor Green
+Write-Host "[T3 Plugin Launcher] Built launcher: $OutPath" -ForegroundColor Green

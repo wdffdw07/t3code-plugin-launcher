@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="./assets/icon-preview.png" alt="T3 Code Plus Icon" width="420" />
+  <img src="./assets/icon-preview.png" alt="T3 Code Plugin Launcher Icon" width="420" />
 </p>
 
-<h1 align="center">T3 Code Plus</h1>
+<h1 align="center">T3 Code Plugin Launcher</h1>
 
 <p align="center">
-  <strong>Non-invasive plugin manager, highlight-to-Side-Chat <code>Ask</code> button, math reading polish, and frosted vector launch overlay for <a href="https://github.com/pingdotgg/t3code">T3 Code</a>.</strong>
+  <strong>Non-invasive plugin launcher & manager for <a href="https://github.com/pingdotgg/t3code">T3 Code</a> — highlight-to-Side-Chat <code>Ask</code> button, math reading polish, and frosted vector launch overlay.</strong>
 </p>
 
 <p align="center">
-  零侵入 T3 Code 桌面端 & Web 端轻量插件管理器 · 划词一键进 Side Chat · 雾化笔迹开屏蒙版 · 数学公式阅读增强
+  零侵入 T3 Code 桌面端 & Web 端轻量插件启动器 · 划词一键进 Side Chat · 雾化笔迹开屏蒙版 · 数学公式阅读增强
 </p>
 
 ---
@@ -39,23 +39,23 @@
 - **Node.js >= 22**（使用内置 `WebSocket` 与 `fetch`，无需 `npm install`）
 - **T3 Code Desktop** 或 **T3 Code Web UI**
 
-### 1. Windows Desktop（推荐：开箱即用或一键编译 `T3 Plus.exe`）
+### 1. Windows Desktop（推荐：开箱即用或一键编译 `T3 Plugin Launcher.exe`）
 
 #### 方式 A：下载 Releases 便携包（免编译）
-1. 前往本仓库 **Releases** 页面下载 `T3-Code-Plus-win-x64.zip`。
-2. **解压整个压缩包到固定目录**（例如 `D:\Tools\t3-code-plus`，不要单独把 `T3 Plus.exe` 拖出来）。
-3. 在文件夹里右键 **`T3 Plus.exe` → 显示更多选项 → 固定到任务栏**，以后直接点击启动即可（若原版 T3 仍在托盘运行，会弹出圆角提示卡片供一键重启切换）。
+1. 前往本仓库 **Releases** 页面下载 `t3code-plugin-launcher-win-x64.zip`。
+2. **解压整个压缩包到固定目录**（例如 `D:\Tools\t3code-plugin-launcher`，不要单独把 `T3 Plugin Launcher.exe` 拖出来）。
+3. 在文件夹里右键 **`T3 Plugin Launcher.exe` → 显示更多选项 → 固定到任务栏**，以后直接点击启动即可（若原版 T3 仍在托盘运行，会弹出圆角提示卡片供一键重启切换）。
 
 #### 方式 B：从源码一键编译
 ```powershell
-git clone https://github.com/wdffdw07/t3-code-plus.git
-cd t3-code-plus
+git clone https://github.com/wdffdw07/t3code-plugin-launcher.git
+cd t3code-plugin-launcher
 
 # 编译原生无黑窗启动器（使用 Windows 内置 csc.exe，无需 Visual Studio / .NET SDK）
 powershell -ExecutionPolicy Bypass -File .\launcher\build-launcher.ps1
 ```
 
-> 自定义路径/端口（可选）：支持环境变量 `T3_CODE_EXE` / `T3_PLUS_PORT`，或在根目录创建 `t3-plus.config.json`（相对路径相对于项目根目录解析，优先级：`CLI 参数 > 环境变量 > 配置文件 > 默认端口 9229`）：
+> 自定义路径/端口（可选）：支持环境变量 `T3_CODE_EXE` / `T3_PLUGIN_PORT`，或在根目录创建 `t3-plugin-launcher.config.json`（相对路径相对于项目根目录解析，优先级：`CLI 参数 > 环境变量 > 配置文件 > 默认端口 9229`）：
 > ```json
 > {
 >   "exePath": "D:\\Apps\\t3code\\T3 Code (Beta).exe",
@@ -83,7 +83,7 @@ npm start
 ### 3. Browser Web UI（Chrome / Edge 扩展或油猴脚本）
 
 - **Chrome / Edge 扩展**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选择本仓库的 `web/extension` 目录。
-- **Tampermonkey / Violentmonkey**：新建脚本，粘入 `web/userscript/t3-code-plus.user.js` 保存即可。
+- **Tampermonkey / Violentmonkey**：新建脚本，粘入 `web/userscript/t3code-plugin-launcher.user.js` 保存即可。
 
 > **说明**：
 > - 默认匹配 `localhost`、`127.0.0.1`、`*.t3.gg`、`*.t3code.dev`、`*.ts.net`。如需用于自定义局域网/私有域名，请在 `web/extension/manifest.json`（遵循 [Chrome Match Patterns](https://developer.chrome.com/docs/extensions/develop/concepts/match-patterns) 语法）或油猴 `@match` 中添加该域名后重新加载。
@@ -121,7 +121,7 @@ npm start
 ## Project Structure / 目录结构
 
 ```text
-t3-code-plus/
+t3code-plugin-launcher/
 ├── runtime/manager.js              # 原生嵌入 T3 UI 的插件管理器运行时
 ├── plugins/
 │   ├── side-ask.js                 # 划词 Ask 按钮 -> 直达右侧 Side Chat
@@ -131,7 +131,7 @@ t3-code-plus/
 ├── host/host.mjs                   # 零依赖 Node 22+ 持久会话 CDP 注入与热重载宿主
 ├── launcher/
 │   ├── Launcher.cs                 # Win32/WPF Per-Monitor HiDPI 静默启动器源码
-│   ├── build-launcher.ps1          # 一键编译 T3 Plus.exe
+│   ├── build-launcher.ps1          # 一键编译 T3 Plugin Launcher.exe
 │   ├── start.ps1                   # PowerShell CLI 启动脚本
 │   └── create-shortcut.ps1         # 创建桌面快捷方式
 ├── web/

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Automated verification for T3 Code Plus:
+ * Automated verification for T3 Code Plugin Launcher:
  * - Syntax checks every JS/MJS file
  * - Validates JSON manifests AND Chromium match-pattern syntax rules strictly
  * - Dry-run compiles the desktop bundle
@@ -21,7 +21,7 @@ const jsFiles = [
   "scripts/build-web.mjs",
   "scripts/check.mjs",
   "web/extension/bundle.js",
-  "web/userscript/t3-code-plus.user.js",
+  "web/userscript/t3code-plugin-launcher.user.js",
   ...listPluginFiles().map((p) => path.join("plugins", p.name)),
 ];
 

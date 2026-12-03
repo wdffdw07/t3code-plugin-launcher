@@ -1,4 +1,4 @@
-name: Build & Release T3 Code Plus
+name: Build & Release T3 Code Plugin Launcher
 
 on:
   push:
@@ -26,24 +26,24 @@ jobs:
       - name: Run syntax, manifest & integrity checks
         run: npm run check
 
-      - name: Compile Windows launcher (T3 Plus.exe)
+      - name: Compile Windows launcher (T3 Plugin Launcher.exe)
         shell: pwsh
         run: |
           & ./launcher/build-launcher.ps1
-          if (-not (Test-Path "./T3 Plus.exe")) { throw "T3 Plus.exe was not built" }
+          if (-not (Test-Path "./T3 Plugin Launcher.exe")) { throw "T3 Plugin Launcher.exe was not built" }
 
       - name: Package & smoke-test portable Windows zip
         shell: pwsh
         run: |
-          $stage = "dist/t3-code-plus"
+          $stage = "dist/t3code-plugin-launcher"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "T3 Plus.exe", "LICENSE", "README.md", "package.json" $stage/
+          Copy-Item "T3 Plugin Launcher.exe", "LICENSE", "README.md", "package.json" $stage/
           Copy-Item -Recurse runtime, plugins, host, assets, launcher, web, scripts, demo $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath dist/T3-Code-Plus-win-x64.zip -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath dist/t3code-plugin-launcher-win-x64.zip -Force
 
           # Smoke-test the extracted portable archive
           $verifyDir = "dist/smoke-verify"
-          Expand-Archive -Path dist/T3-Code-Plus-win-x64.zip -DestinationPath $verifyDir -Force
+          Expand-Archive -Path dist/t3code-plugin-launcher-win-x64.zip -DestinationPath $verifyDir -Force
           Push-Location $verifyDir
           npm run check
           if ($LASTEXITCODE -ne 0) { throw "Portable archive smoke check failed" }
@@ -51,8 +51,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: T3-Code-Plus-win-x64
-          path: dist/T3-Code-Plus-win-x64.zip
+          name: t3code-plugin-launcher-win-x64
+          path: dist/t3code-plugin-launcher-win-x64.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -63,12 +63,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: T3-Code-Plus-win-x64
+          name: t3code-plugin-launcher-win-x64
           path: dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/T3-Code-Plus-win-x64.zip
+          files: dist/t3code-plugin-launcher-win-x64.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

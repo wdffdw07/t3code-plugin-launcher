@@ -2,7 +2,7 @@
 /**
  * Bundles runtime/manager.js + plugins/*.js into:
  *   - web/extension/bundle.js             (Chrome / Edge Manifest V3 extension)
- *   - web/userscript/t3-code-plus.user.js (Tampermonkey / Violentmonkey)
+ *   - web/userscript/t3code-plugin-launcher.user.js (Tampermonkey / Violentmonkey)
  *
  * Uses strict T3 Code DOM markers so the bundle stays completely inert on non-T3 pages,
  * and keeps a lightweight observer active across delayed login / SPA transitions.
@@ -65,8 +65,8 @@ fs.mkdirSync(path.dirname(extOut), { recursive: true });
 fs.writeFileSync(extOut, webGuardedSource, "utf8");
 
 const userscriptHeader = `// ==UserScript==
-// @name         T3 Code Plus
-// @namespace    https://github.com/wdffdw07/t3-code-plus
+// @name         T3 Code Plugin Launcher
+// @namespace    https://github.com/wdffdw07/t3code-plugin-launcher
 // @version      1.0.0
 // @description  Non-invasive plugin manager for T3 Code: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.
 // @match        http://localhost:*/*
@@ -82,12 +82,12 @@ const userscriptHeader = `// ==UserScript==
 
 `;
 
-const userOut = path.join(rootDir, "web", "userscript", "t3-code-plus.user.js");
+const userOut = path.join(rootDir, "web", "userscript", "t3code-plugin-launcher.user.js");
 fs.mkdirSync(path.dirname(userOut), { recursive: true });
 fs.writeFileSync(userOut, userscriptHeader + webGuardedSource, "utf8");
 
 console.log(
   `Built web bundles with ${pluginNames.length} plugin(s) (${pluginNames.join(", ")}):\n` +
     `  - web/extension/bundle.js\n` +
-    `  - web/userscript/t3-code-plus.user.js`
+    `  - web/userscript/t3code-plugin-launcher.user.js`
 );

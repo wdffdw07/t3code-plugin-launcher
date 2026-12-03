@@ -5,6 +5,7 @@ dist/
 *.lnk
 
 # Local optional overrides
+t3-plugin-launcher.config.json
 t3-plus.config.json
 
 # OS / Editor cruft

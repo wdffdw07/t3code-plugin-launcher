@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * T3 Code Plus — Non-invasive CDP Plugin Host & Hot-Reload Watcher.
+ * T3 Code Plugin Launcher — Non-invasive CDP Plugin Host & Hot-Reload Watcher.
  * Keeps persistent per-target CDP sessions so Page.addScriptToEvaluateOnNewDocument
  * survives page reloads (Ctrl+R), enforces a per-port single-instance lock, verifies
  * T3 Code target identity on loopback only, and serializes hot reloads cleanly.
@@ -19,7 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const runtimePath = path.join(rootDir, "runtime", "manager.js");
 const pluginsDir = path.join(rootDir, "plugins");
-const configPath = path.join(rootDir, "t3-plus.config.json");
+const configPath = path.join(rootDir, "t3-plugin-launcher.config.json");
 
 function validatePort(value) {
   const num = Number(value);
@@ -37,7 +37,7 @@ function readConfigPort() {
       return validatePort(parsed.port);
     }
   } catch (err) {
-    throw new Error(`Invalid t3-plus.config.json: ${err.message}`);
+    throw new Error(`Invalid t3-plugin-launcher.config.json: ${err.message}`);
   }
   return null;
 }
@@ -52,7 +52,11 @@ function parseArgs(argv) {
     else if (a === "--watch") watch = true;
     else if (a === "--timeout" && argv[i + 1]) timeoutMs = Number(argv[++i]);
   }
-  const envPort = process.env.T3_PLUS_PORT ? validatePort(process.env.T3_PLUS_PORT) : null;
+  const envPort = process.env.T3_PLUGIN_PORT
+    ? validatePort(process.env.T3_PLUGIN_PORT)
+    : process.env.T3_PLUS_PORT
+      ? validatePort(process.env.T3_PLUS_PORT)
+      : null;
   const cfgPort = readConfigPort();
   const port = cliPort ?? envPort ?? cfgPort ?? 9229;
   return { port, watch, timeoutMs };
@@ -76,7 +80,7 @@ export function buildBundle(mode = "desktop") {
   const plugins = listPluginFiles();
   const chunks = [
     `window.__t3CodePlusMode = ${JSON.stringify(mode)};`,
-    `/* === T3 Code Plus Plugin Manager Runtime === */`,
+    `/* === T3 Code Plugin Launcher Runtime === */`,
     managerCode,
   ];
 
@@ -107,7 +111,7 @@ function isPidAlive(pid) {
 }
 
 function acquirePortLock(port) {
-  const lockPath = path.join(os.tmpdir(), `t3-code-plus-host-${port}.lock`);
+  const lockPath = path.join(os.tmpdir(), `t3code-plugin-launcher-host-${port}.lock`);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, "wx");
@@ -195,7 +199,7 @@ async function fetchT3Targets(port) {
   if (pageTargets.length > 0 && !isLikelyT3Endpoint(versionInfo, pageTargets)) {
     const err = new Error(
       `Port ${port} is occupied by a non-T3 browser/app (${versionInfo?.Browser || "unknown"}). ` +
-        `Refusing to inject. Choose a free port via T3_PLUS_PORT or t3-plus.config.json.`
+        `Refusing to inject. Choose a free port via T3_PLUGIN_PORT or t3-plugin-launcher.config.json.`
     );
     err.code = "PORT_CONFLICT";
     throw err;
@@ -356,7 +360,7 @@ async function main() {
 
   const releaseLock = acquirePortLock(port);
   if (!releaseLock) {
-    console.log(`[T3 Code Plus] Another host instance is already managing port ${port}; exiting.`);
+    console.log(`[T3 Plugin Launcher] Another host instance is already managing port ${port}; exiting.`);
     return;
   }
 
@@ -411,7 +415,7 @@ async function main() {
           await session.connect();
           sessions.set(target.id, session);
         } catch (err) {
-          console.error(`[T3 Code Plus] Skipped target ${target.id}: ${err.message}`);
+          console.error(`[T3 Plugin Launcher] Skipped target ${target.id}: ${err.message}`);
           continue;
         }
       }
@@ -421,7 +425,7 @@ async function main() {
           const ok = await session.applyBundle(source);
           if (ok) injectedCount += 1;
         } catch (err) {
-          console.error(`[T3 Code Plus] Inject failed on ${target.title || target.id}: ${err.message}`);
+          console.error(`[T3 Plugin Launcher] Inject failed on ${target.title || target.id}: ${err.message}`);
           session.close();
           sessions.delete(target.id);
         }
@@ -430,7 +434,7 @@ async function main() {
 
     if (injectedCount > 0) {
       console.log(
-        `[T3 Code Plus] ${reason}: active on ${injectedCount} window(s) (${pluginNames.join(", ") || "no plugins"}).`
+        `[T3 Plugin Launcher] ${reason}: active on ${injectedCount} window(s) (${pluginNames.join(", ") || "no plugins"}).`
       );
     }
     return injectedCount;
@@ -441,7 +445,7 @@ async function main() {
       .then(() => syncTargets(reason, forceReapplyExisting))
       .catch((err) => {
         if (err?.code === "PORT_CONFLICT") throw err;
-        console.error(`[T3 Code Plus] ${reason} error:`, err.message || err);
+        console.error(`[T3 Plugin Launcher] ${reason} error:`, err.message || err);
         return 0;
       });
     return syncChain;
@@ -457,7 +461,7 @@ async function main() {
       if (initialInjected > 0) break;
     } catch (err) {
       if (err?.code === "PORT_CONFLICT") {
-        console.error(`[T3 Code Plus] ${err.message}`);
+        console.error(`[T3 Plugin Launcher] ${err.message}`);
         shutdown(1);
         return;
       }
@@ -467,7 +471,7 @@ async function main() {
 
   if (initialInjected === 0) {
     console.error(
-      `[T3 Code Plus] Could not attach to T3 Code on http://127.0.0.1:${port}. ` +
+      `[T3 Plugin Launcher] Could not attach to T3 Code on http://127.0.0.1:${port}. ` +
         `Ensure any existing T3 Code window (including tray icon) is closed, then launch with --remote-debugging-port=${port}.`
     );
     shutdown(1);
@@ -481,7 +485,7 @@ async function main() {
     return;
   }
 
-  console.log(`[T3 Code Plus] Watching plugins/ and runtime/ on port ${port} (persistent reload-safe sessions).`);
+  console.log(`[T3 Plugin Launcher] Watching plugins/ and runtime/ on port ${port} (persistent reload-safe sessions).`);
 
   const scheduleHotReload = (changedFile) => {
     if (stopping) return;
@@ -514,7 +518,7 @@ async function main() {
       consecutiveFailures = 0;
     } catch (err) {
       if (err?.code === "PORT_CONFLICT") {
-        console.error(`[T3 Code Plus] ${err.message}`);
+        console.error(`[T3 Plugin Launcher] ${err.message}`);
         shutdown(1);
         return;
       }
@@ -522,7 +526,7 @@ async function main() {
       // Require 3 consecutive failed polls (~7.5s) before concluding T3 Code exited,
       // preventing transient hiccups from terminating the host prematurely.
       if (consecutiveFailures >= 3 && sessions.size === 0) {
-        console.log("[T3 Code Plus] T3 Code closed; host exiting cleanly.");
+        console.log("[T3 Plugin Launcher] T3 Code closed; host exiting cleanly.");
         shutdown(0);
         return;
       }
@@ -534,7 +538,7 @@ const isEntry =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isEntry) {
   main().catch((err) => {
-    console.error("[T3 Code Plus] Fatal:", err.message || err);
+    console.error("[T3 Plugin Launcher] Fatal:", err.message || err);
     process.exit(1);
   });
 }

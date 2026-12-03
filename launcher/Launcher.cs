@@ -220,13 +220,13 @@ internal static class Program
 
     private static void ShowError(string message)
     {
-        MessageBox.Show(message, "T3 Code Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+        MessageBox.Show(message, "T3 Plugin Launcher", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private static Dictionary<string, object> LoadConfig(string baseDir, out string configError)
     {
         configError = null;
-        var cfgPath = System.IO.Path.Combine(baseDir, "t3-plus.config.json");
+        var cfgPath = System.IO.Path.Combine(baseDir, "t3-plugin-launcher.config.json");
         if (!File.Exists(cfgPath)) return null;
         try
         {
@@ -234,13 +234,13 @@ internal static class Program
             var parsed = serializer.DeserializeObject(File.ReadAllText(cfgPath)) as Dictionary<string, object>;
             if (parsed == null)
             {
-                configError = "t3-plus.config.json 格式无效，根节点必须是 JSON 对象。";
+                configError = "t3-plugin-launcher.config.json 格式无效，根节点必须是 JSON 对象。";
             }
             return parsed;
         }
         catch (Exception ex)
         {
-            configError = "无法解析 t3-plus.config.json：\n" + ex.Message;
+            configError = "无法解析 t3-plugin-launcher.config.json：\n" + ex.Message;
             return null;
         }
     }
@@ -248,13 +248,14 @@ internal static class Program
     private static int ResolvePort(Dictionary<string, object> config, out string portError)
     {
         portError = null;
-        var envPort = Environment.GetEnvironmentVariable("T3_PLUS_PORT");
+        var envPort = Environment.GetEnvironmentVariable("T3_PLUGIN_PORT");
+        if (string.IsNullOrEmpty(envPort)) envPort = Environment.GetEnvironmentVariable("T3_PLUS_PORT");
         if (!string.IsNullOrEmpty(envPort))
         {
             int parsed;
             if (!int.TryParse(envPort, out parsed) || parsed < 1 || parsed > 65535)
             {
-                portError = "环境变量 T3_PLUS_PORT 无效（应为 1–65535 的整数）：" + envPort;
+                portError = "环境变量 T3_PLUGIN_PORT 无效（应为 1–65535 的整数）：" + envPort;
                 return -1;
             }
             return parsed;
@@ -264,7 +265,7 @@ internal static class Program
             int parsed;
             if (!int.TryParse(Convert.ToString(config["port"]), out parsed) || parsed < 1 || parsed > 65535)
             {
-                portError = "t3-plus.config.json 中的 port 无效（应为 1–65535 的整数）。";
+                portError = "t3-plugin-launcher.config.json 中的 port 无效（应为 1–65535 的整数）。";
                 return -1;
             }
             return parsed;
@@ -295,7 +296,7 @@ internal static class Program
                     ? raw
                     : System.IO.Path.GetFullPath(System.IO.Path.Combine(baseDir, raw));
                 if (File.Exists(resolvedCfg)) return resolvedCfg;
-                exeError = "t3-plus.config.json 中的 exePath 不存在：\n" + resolvedCfg;
+                exeError = "t3-plugin-launcher.config.json 中的 exePath 不存在：\n" + resolvedCfg;
                 return null;
             }
         }
@@ -313,7 +314,7 @@ internal static class Program
         {
             if (File.Exists(path)) return path;
         }
-        exeError = "未检测到 T3 Code 桌面端安装路径。\n可在环境变量 T3_CODE_EXE 或 t3-plus.config.json 中配置 exePath。";
+        exeError = "未检测到 T3 Code 桌面端安装路径。\n可在环境变量 T3_CODE_EXE 或 t3-plugin-launcher.config.json 中配置 exePath。";
         return null;
     }
 
@@ -349,7 +350,7 @@ internal static class Program
                 int major;
                 if (parts.Length == 0 || !int.TryParse(parts[0], out major) || major < 22)
                 {
-                    nodeError = "当前 Node.js 版本为 " + output + "，T3 Code Plus 需要 Node.js >= 22（内置原生 WebSocket）。";
+                    nodeError = "当前 Node.js 版本为 " + output + "，T3 Plugin Launcher 需要 Node.js >= 22（内置原生 WebSocket）。";
                     return false;
                 }
                 return true;
@@ -503,7 +504,7 @@ internal static class Program
 
         // Serialize repeated clicks on the same user + port with a named OS mutex.
         bool createdNew;
-        using (var launchMutex = new Mutex(true, "Local\\T3CodePlusLauncher_" + port, out createdNew))
+        using (var launchMutex = new Mutex(true, "Local\\T3PluginLauncher_" + port, out createdNew))
         {
             if (!createdNew)
             {
@@ -518,7 +519,7 @@ internal static class Program
                 var runtimePath = System.IO.Path.Combine(baseDir, "runtime", "manager.js");
                 if (!File.Exists(hostPath) || !File.Exists(runtimePath))
                 {
-                    ShowError("插件包文件不完整（缺少 host/host.mjs 或 runtime/manager.js）。\n请确认已解压完整目录，不要单独移动 T3 Plus.exe。");
+                    ShowError("插件包文件不完整（缺少 host/host.mjs 或 runtime/manager.js）。\n请确认已解压完整目录，不要单独移动 T3 Plugin Launcher.exe。");
                     return;
                 }
 
@@ -540,7 +541,7 @@ internal static class Program
                 var probe = ProbeCdpEndpoint(port);
                 if (probe == EndpointProbeResult.PortConflict)
                 {
-                    ShowError("端口 " + port + " 已被其他程序（非 T3 Code）占用。\n请在 t3-plus.config.json 或环境变量 T3_PLUS_PORT 中更换一个空闲端口。");
+                    ShowError("端口 " + port + " 已被其他程序（非 T3 Code）占用。\n请在 t3-plugin-launcher.config.json 或环境变量 T3_PLUGIN_PORT 中更换一个空闲端口。");
                     return;
                 }
 
@@ -553,7 +554,7 @@ internal static class Program
                     {
                         if (!CloseTargetProcessesSafely(t3ExePath))
                         {
-                            MessageBox.Show("未能完全关闭原版 T3 Code，请手动退出托盘图标后再试。", "T3 Code Plus", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            MessageBox.Show("未能完全关闭原版 T3 Code，请手动退出托盘图标后再试。", "T3 Plugin Launcher", MessageBoxButton.OK, MessageBoxImage.Warning);
                             return;
                         }
                         LaunchHostAndT3(baseDir, hostPath, t3ExePath, port, false);

@@ -8,16 +8,18 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
 $hostPath = Join-Path $rootDir "host\host.mjs"
-$configPath = Join-Path $rootDir "t3-plus.config.json"
+$configPath = Join-Path $rootDir "t3-plugin-launcher.config.json"
 
 $cfg = $null
 if (Test-Path $configPath) {
   $cfg = Get-Content -Path $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
-# Precedence: CLI -Port > env T3_PLUS_PORT > t3-plus.config.json > 9229
+# Precedence: CLI -Port > env T3_PLUGIN_PORT > t3-plugin-launcher.config.json > 9229
 if ($Port -eq 0) {
-  if ($env:T3_PLUS_PORT) {
+  if ($env:T3_PLUGIN_PORT) {
+    $Port = [int]$env:T3_PLUGIN_PORT
+  } elseif ($env:T3_PLUS_PORT) {
     $Port = [int]$env:T3_PLUS_PORT
   } elseif ($cfg -and $null -ne $cfg.port) {
     $Port = [int]$cfg.port
@@ -45,7 +47,7 @@ function Probe-CdpEndpoint {
 
 $probe = Probe-CdpEndpoint -CheckPort $Port
 if ($probe -eq "conflict") {
-  Write-Error "Port $Port is occupied by a non-T3 browser/app. Choose another port via -Port, T3_PLUS_PORT, or t3-plus.config.json."
+  Write-Error "Port $Port is occupied by a non-T3 browser/app. Choose another port via -Port, T3_PLUGIN_PORT, or t3-plugin-launcher.config.json."
   exit 1
 }
 
@@ -71,7 +73,7 @@ if ($probe -eq "none") {
   }
 
   if (-not $ExePath -or -not (Test-Path $ExePath)) {
-    Write-Error "T3 Code Desktop executable not found. Pass -ExePath, set T3_CODE_EXE, or configure exePath in t3-plus.config.json."
+    Write-Error "T3 Code Desktop executable not found. Pass -ExePath, set T3_CODE_EXE, or configure exePath in t3-plugin-launcher.config.json."
     exit 1
   }
 
@@ -93,10 +95,10 @@ if ($probe -eq "none") {
     exit 1
   }
 
-  Write-Host "[T3 Code Plus] Launching T3 Code Desktop on CDP port $Port..." -ForegroundColor Cyan
+  Write-Host "[T3 Plugin Launcher] Launching T3 Code Desktop on CDP port $Port..." -ForegroundColor Cyan
   Start-Process -FilePath $ExePath -ArgumentList "--remote-debugging-port=$Port"
 } else {
-  Write-Host "[T3 Code Plus] Attaching to running T3 Code on port $Port..." -ForegroundColor Cyan
+  Write-Host "[T3 Plugin Launcher] Attaching to running T3 Code on port $Port..." -ForegroundColor Cyan
 }
 
 $nodeArgs = @($hostPath, "--port", "$Port")

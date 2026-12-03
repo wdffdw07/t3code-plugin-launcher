@@ -1,7 +1,7 @@
 {
-  "name": "t3-code-plus",
+  "name": "t3code-plugin-launcher",
   "version": "1.0.0",
-  "description": "Non-invasive plugin manager, highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay for T3 Code.",
+  "description": "Non-invasive plugin launcher & manager for T3 Code: highlight-to-Side-Chat Ask button, math reading polish, and frosted vector launch overlay.",
   "license": "MIT",
   "private": false,
   "engines": {

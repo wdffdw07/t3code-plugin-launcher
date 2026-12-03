@@ -17,7 +17,7 @@
     if (window.__t3CodePlusWebBooted) return;
     window.__t3CodePlusWebBooted = true;
     window.__t3CodePlusMode = "web";
-    /* === T3 Code Plus Plugin Manager Runtime === */
+    /* === T3 Code Plugin Launcher Runtime === */
     (() => {
       "use strict";
     
