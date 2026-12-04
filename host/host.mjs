@@ -265,8 +265,12 @@ async function fetchT3Targets(port) {
 
   const ua = String(versionInfo?.["User-Agent"] || "");
   const browser = String(versionInfo?.Browser || "");
-  const looksElectron = /Electron/i.test(ua) || /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser);
-  const explicitlyT3 = /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser);
+  const protoVer = String(versionInfo?.["Protocol-Version"] || "");
+  const looksElectron =
+    Boolean(browser && protoVer) &&
+    (/Electron/i.test(ua) || /T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser));
+  const explicitlyT3 =
+    Boolean(browser && protoVer) && (/T3\s*Code/i.test(ua) || /T3\s*Code/i.test(browser));
 
   const pageTargets = (Array.isArray(rawTargets) ? rawTargets : []).filter(
     (t) =>

@@ -626,6 +626,25 @@ internal static class TargetEligibility
         return u.Port == expectedPort;
     }
 
+    public static bool IsValidCdpVersionObject(Dictionary<string, object> verObj, int port)
+    {
+        if (verObj == null) return false;
+        var browser = verObj.ContainsKey("Browser") && verObj["Browser"] != null ? Convert.ToString(verObj["Browser"]) : "";
+        var protoVer = verObj.ContainsKey("Protocol-Version") && verObj["Protocol-Version"] != null ? Convert.ToString(verObj["Protocol-Version"]) : "";
+        var ua = verObj.ContainsKey("User-Agent") && verObj["User-Agent"] != null ? Convert.ToString(verObj["User-Agent"]) : "";
+        var wsUrl = verObj.ContainsKey("webSocketDebuggerUrl") && verObj["webSocketDebuggerUrl"] != null ? Convert.ToString(verObj["webSocketDebuggerUrl"]) : "";
+
+        // Must be a genuine Chromium/Electron DevTools JSON payload (rejects HTML SPA pages like T3 server port 3773!).
+        if (string.IsNullOrEmpty(browser) || string.IsNullOrEmpty(protoVer)) return false;
+        if (!string.IsNullOrEmpty(wsUrl) && !IsSafeLoopbackWsUrl(wsUrl, port)) return false;
+
+        return ua.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               ua.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               ua.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               browser.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               browser.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
     public static string FetchLoopbackJson(string url, int timeoutMs)
     {
         Uri u;
@@ -1052,18 +1071,19 @@ internal sealed class NativePluginHost
         var listJson = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + _port + "/json/list", 2000);
         endpointReachable = true;
 
-        var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-        var verObj = ser.DeserializeObject(versionJson) as Dictionary<string, object>;
-        var listObj = ser.DeserializeObject(listJson) as object[];
+        var trimmedVer = (versionJson ?? "").TrimStart();
+        var trimmedList = (listJson ?? "").TrimStart();
+        if (!trimmedVer.StartsWith("{", StringComparison.Ordinal) || !trimmedList.StartsWith("[", StringComparison.Ordinal))
+        {
+            portConflict = true;
+            return new List<CdpTargetInfo>();
+        }
 
-        var ua = verObj != null && verObj.ContainsKey("User-Agent") ? Convert.ToString(verObj["User-Agent"]) : "";
-        var browser = verObj != null && verObj.ContainsKey("Browser") ? Convert.ToString(verObj["Browser"]) : "";
-        bool looksElectron = ua.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             ua.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             ua.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             browser.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             browser.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (!looksElectron)
+        var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+        var verObj = ser.DeserializeObject(trimmedVer) as Dictionary<string, object>;
+        var listObj = ser.DeserializeObject(trimmedList) as object[];
+
+        if (verObj == null || listObj == null || !TargetEligibility.IsValidCdpVersionObject(verObj, _port))
         {
             portConflict = true;
             return new List<CdpTargetInfo>();
@@ -1560,10 +1580,17 @@ internal static class Program
         try
         {
             var body = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + port + "/json/version", 700);
-            bool looksElectron = body.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 body.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 body.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0;
-            return looksElectron ? EndpointProbeResult.T3Ready : EndpointProbeResult.PortConflict;
+            var trimmed = (body ?? "").TrimStart();
+            if (!trimmed.StartsWith("{", StringComparison.Ordinal))
+            {
+                // Reject HTML SPA fallbacks (such as T3 Code's own local web server on port 3773).
+                return EndpointProbeResult.PortConflict;
+            }
+            var ser = new JavaScriptSerializer { MaxJsonLength = 2 * 1024 * 1024 };
+            var verObj = ser.DeserializeObject(trimmed) as Dictionary<string, object>;
+            return TargetEligibility.IsValidCdpVersionObject(verObj, port)
+                ? EndpointProbeResult.T3Ready
+                : EndpointProbeResult.PortConflict;
         }
         catch
         {
@@ -1727,8 +1754,19 @@ internal static class Program
         return "\"" + value.Replace("\"", "\\\"") + "\"";
     }
 
+    private static void LogLauncher(string message)
+    {
+        try
+        {
+            var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "t3code-plugin-launcher.log");
+            File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine, Encoding.UTF8);
+        }
+        catch { }
+    }
+
     private static void LaunchBuiltInHostAndT3(string baseDir, string t3ExePath, int port, bool alreadyListening)
     {
+        LogLauncher("LaunchBuiltInHostAndT3 port=" + port + " alreadyListening=" + alreadyListening + " t3Exe=" + t3ExePath);
         // Spawn self in silent --host mode (uses built-in .NET ClientWebSocket — zero Node.js required).
         var selfExe = Process.GetCurrentProcess().MainModule.FileName;
         var hostArgs = "--host --port " + port + " --t3-exe " + QuoteArg(t3ExePath);

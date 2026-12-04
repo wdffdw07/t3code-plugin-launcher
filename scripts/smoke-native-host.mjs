@@ -119,7 +119,14 @@ async function testNativeUnrelatedElectronRejected() {
     const port = server.address().port;
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/json/version") {
-      res.end(JSON.stringify({ Browser: "OtherElectronApp/1.0", "User-Agent": "Electron/35.0" }));
+      res.end(
+        JSON.stringify({
+          Browser: "OtherElectronApp/1.0",
+          "Protocol-Version": "1.3",
+          "User-Agent": "Electron/35.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/other`,
+        })
+      );
     } else if (req.url === "/json/list") {
       res.end(
         JSON.stringify([
@@ -214,7 +221,14 @@ async function testNativeMixedTargetsAndNavigation() {
     const port = server.address().port;
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/json/version") {
-      res.end(JSON.stringify({ Browser: "T3 Code/0.1.13", "User-Agent": "Electron/35.0" }));
+      res.end(
+        JSON.stringify({
+          Browser: "T3 Code/0.1.13",
+          "Protocol-Version": "1.3",
+          "User-Agent": "Electron/35.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/t3`,
+        })
+      );
     } else if (req.url === "/json/list") {
       res.end(
         JSON.stringify(
@@ -352,7 +366,14 @@ async function testNodeHostRejectsGenericElectron() {
     const port = server.address().port;
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/json/version") {
-      res.end(JSON.stringify({ Browser: "OtherElectronApp/1.0", "User-Agent": "Electron/35.0" }));
+      res.end(
+        JSON.stringify({
+          Browser: "OtherElectronApp/1.0",
+          "Protocol-Version": "1.3",
+          "User-Agent": "Electron/35.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/other`,
+        })
+      );
     } else if (req.url === "/json/list") {
       res.end(
         JSON.stringify([
@@ -419,7 +440,14 @@ async function testNodeHostMixedTargets() {
     const port = server.address().port;
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/json/version") {
-      res.end(JSON.stringify({ Browser: "T3 Code/0.1.13", "User-Agent": "Electron/35.0" }));
+      res.end(
+        JSON.stringify({
+          Browser: "T3 Code/0.1.13",
+          "Protocol-Version": "1.3",
+          "User-Agent": "Electron/35.0",
+          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/t3`,
+        })
+      );
     } else if (req.url === "/json/list") {
       res.end(
         JSON.stringify(
@@ -500,9 +528,36 @@ async function testNodeHostMixedTargets() {
   }
 }
 
+// --- Test 6: HTML SPA fallback on /json/version (like T3 Code web server on port 3773) is rejected ---
+async function testHtmlSpaRejected() {
+  const server = http.createServer((req, res) => {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end("<!doctype html><html><head><title>T3 Code</title></head><body></body></html>");
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  try {
+    const code = await runProcExpectExit(
+      exePath,
+      ["--host", "--port", String(port), "--expected-pid", String(process.pid)],
+      path.dirname(exePath),
+      5000
+    );
+    if (code === 0) {
+      throw new Error("Native host must not treat HTML SPA server (like T3 port 3773) as valid CDP");
+    }
+    console.log(`[smoke-hosts] PASS 6/6: HTML SPA server returning '<title>T3 Code</title>' rejected (exit ${code})`);
+  } finally {
+    server.close();
+  }
+}
+
 await testNativeUnrelatedElectronRejected();
 await testNativeRedirectRejected();
 await testNativeMixedTargetsAndNavigation();
 await testNodeHostRejectsGenericElectron();
 await testNodeHostMixedTargets();
+await testHtmlSpaRejected();
 console.log("[smoke-hosts] ALL NATIVE & NODE CDP HOST SECURITY TESTS PASSED.");

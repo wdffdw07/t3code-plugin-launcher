@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "T3 Code Plugin Launcher",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Plugin manager for T3 Code Web UI: highlight-to-Side-Chat Ask button and frosted launch animation.",
   "content_scripts": [
     {
