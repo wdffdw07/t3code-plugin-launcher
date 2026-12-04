@@ -76,6 +76,10 @@ jobs:
             if (-not (Test-Path (Join-Path $tmpDir $rel))) { throw "Missing installed file: $rel" }
           }
 
+          $env:T3_TEST_BROWSER = Join-Path ${env:ProgramFiles(x86)} "Microsoft/Edge/Application/msedge.exe"
+          node (Join-Path $tmpDir "scripts/test-md-preview.mjs")
+          if ($LASTEXITCODE -ne 0) { throw "Browser preview from the installed package failed" }
+
           $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\T3CodePluginLauncher"
           if (-not (Test-Path $regPath)) { throw "Uninstall registry key was not created" }
 
@@ -144,6 +148,8 @@ jobs:
           Push-Location $verifyDir
           npm run check
           if ($LASTEXITCODE -ne 0) { throw "Portable archive smoke check failed" }
+          npm run test:md
+          if ($LASTEXITCODE -ne 0) { throw "Portable archive Markdown preview failed" }
           Pop-Location
 
       - uses: actions/upload-artifact@v4

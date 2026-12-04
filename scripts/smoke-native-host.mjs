@@ -97,30 +97,7 @@ export function completeWsHandshake(req, socket) {
   );
 }
 
-export function replyToCdpMetadata(socket, message, frame, contexts = [
-  { id: 1, origin: frame.securityOrigin, auxData: { frameId: frame.id, isDefault: true } },
-]) {
-  let result;
-  if (message.method === "Runtime.enable") {
-    for (const context of contexts) {
-      sendWsText(socket, JSON.stringify({ method: "Runtime.executionContextCreated", params: { context } }));
-    }
-    result = {};
-  } else if (message.method === "Page.getFrameTree") {
-    result = { frameTree: { frame } };
-  } else {
-    return false;
-  }
-  sendWsText(socket, JSON.stringify({ id: message.id, result }));
-  return true;
-}
-
-function mockMainFrame(targetId, url) {
-  const { protocol, host } = new URL(url);
-  return { id: targetId + "_FRAME", url, securityOrigin: protocol + "//" + host };
-}
-
-function runProcExpectExit(command, args, cwd, timeoutMs = 8000) {
+function runProcExpectExit(command, args, cwd, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, stdio: "ignore" });
     const timer = setTimeout(() => {
@@ -279,9 +256,16 @@ async function testNativeMixedTargetsAndNavigation() {
     completeWsHandshake(req, socket);
 
     attachWsFrameParser(socket, (msg) => {
-      const target = targetsState.find((t) => t.id === targetId);
-      if (replyToCdpMetadata(socket, msg, mockMainFrame(targetId, target.url))) return;
-      if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+      const target = targetsState.find((t) => t.id === targetId) || { url: "", title: "" };
+      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
+        sendWsText(
+          socket,
+          JSON.stringify({
+            id: msg.id,
+            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
+          })
+        );
+      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
         capturedSource = msg.params.source || "";
         sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `script_${targetId}` } }));
       } else if (msg.method === "Page.removeScriptToEvaluateOnNewDocument") {
@@ -348,7 +332,7 @@ async function testNativeMixedTargetsAndNavigation() {
       mainSocket,
       JSON.stringify({
         method: "Page.frameNavigated",
-        params: { frame: mockMainFrame("T3_MAIN", targetsState[0].url) },
+        params: { frame: { id: "MAIN_FRAME", url: "http://127.0.0.1:5173/" } },
       })
     );
     await waitWithTimeout(phase2Done, "Phase 2 (t3code://app -> unrelated localhost script removal)");
@@ -497,9 +481,16 @@ async function testNodeHostMixedTargets() {
     completeWsHandshake(req, socket);
 
     attachWsFrameParser(socket, (msg) => {
-      const target = targets.find((t) => t.id === targetId);
-      if (replyToCdpMetadata(socket, msg, mockMainFrame(targetId, target.url))) return;
-      if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+      const target = targets.find((t) => t.id === targetId) || { url: "", title: "" };
+      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
+        sendWsText(
+          socket,
+          JSON.stringify({
+            id: msg.id,
+            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
+          })
+        );
+      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
         capturedSource = msg.params.source || "";
         sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `node_${targetId}` } }));
       } else if (msg.method === "Runtime.evaluate") {

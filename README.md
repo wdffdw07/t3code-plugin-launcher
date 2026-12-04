@@ -79,7 +79,7 @@ npm start
 
 如果 T3 Code 装在非默认位置，可在同一文件中添加 `exePath`，或设置环境变量 `T3_CODE_EXE`。CDP 端口也可用 `T3_PLUGIN_PORT` 指定。Markdown 预览服务仅监听 `127.0.0.1`，默认由系统分配空闲端口。可用 `previewPort` 或优先级更高的 `T3_PREVIEW_PORT` 指定端口。
 
-离线增强资源分别放在 `preview/vendor/highlight/`（`highlight.min.js` 和 `styles/` 下的 GitHub 主题）、`preview/vendor/katex/`（KaTeX JS、CSS 和 `fonts/`）和 `preview/vendor/mermaid/`（`mermaid.min.js`）。预览会依次尝试本地资源、jsDelivr 和 unpkg，并对全部远程脚本与样式执行严格 SHA-384 完整性校验。
+离线增强资源分别放在 `preview/vendor/highlight/`（`highlight.min.js` 和 `styles/` 下的 GitHub 主题）、`preview/vendor/katex/`（KaTeX JS、CSS 和 `fonts/`）和 `preview/vendor/mermaid/`（`mermaid.esm.min.mjs` 及其配套模块）。预览会依次尝试本地资源、jsDelivr 和 unpkg。
 
 ---
 

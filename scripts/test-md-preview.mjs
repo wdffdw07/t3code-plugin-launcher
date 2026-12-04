@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -8,8 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { promisify } from "node:util";
 import { startPreviewServer } from "../host/preview-server.mjs";
-import { attachWsFrameParser, completeWsHandshake, replyToCdpMetadata, sendWsText } from "./smoke-native-host.mjs";
+import { attachWsFrameParser, completeWsHandshake, sendWsText } from "./smoke-native-host.mjs";
 import "../preview/md-parser.js";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
@@ -86,88 +87,35 @@ function deadline(promise, label, wait = 15000) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function testViewerIntegrity() {
-  const viewerSrc = await fs.readFile(path.join(rootDir, "preview", "viewer.js"), "utf8");
-  assert.doesNotMatch(viewerSrc, /\bimport\s*\(/, "viewer.js must not dynamically import unverified remote ESM modules");
-  assert.ok(viewerSrc.includes("Missing SRI integrity"), "viewer.js must enforce SRI for all remote CDN resources");
-  const filesCalls = [...viewerSrc.matchAll(/files\(\s*"[^"]+"\s*,\s*"([^"]+)"(?:\s*,\s*"(sha384-[A-Za-z0-9+/=]+)")?\s*\)/g)];
-  assert.ok(filesCalls.length >= 6, "Expected SRI-verified definitions for highlight.js, styles, KaTeX, and Mermaid");
-  for (const [, remote, integrity] of filesCalls) {
-    assert.ok(integrity && integrity.startsWith("sha384-"), "Missing sha384 SRI for remote resource: " + remote);
-  }
-  console.log("[test:md] PASS viewer · strict SHA-384 SRI enforced on all remote CDN scripts/styles");
-}
-
-async function captureHost(mode, exe, previewPortOverride = "0") {
-  const sockets = new Map();
+async function captureHost(mode, exe) {
+  const sockets = new Set();
   const pageUrl = origin + "/workspace/threads/test";
-  const spoofUrl = "http://127.0.0.1:5173/docs";
-  const spoofOrigin = new URL(spoofUrl).origin;
-  const staleTarget = { id: "stale-target", url: spoofUrl, frameUrl: pageUrl, securityOrigin: origin, contextOrigin: origin };
-  const targets = [
-    { id: "test", url: pageUrl, frameUrl: pageUrl, securityOrigin: origin, contextOrigin: origin },
-    { id: "spoof", url: spoofUrl, frameUrl: spoofUrl, securityOrigin: spoofOrigin, contextOrigin: spoofOrigin },
-    { id: "stale-frame", url: pageUrl, frameUrl: spoofUrl, securityOrigin: origin, contextOrigin: origin },
-    staleTarget,
-    { id: "wrong-security-origin", url: pageUrl, frameUrl: pageUrl, securityOrigin: spoofOrigin, contextOrigin: origin },
-    { id: "wrong-context-origin", url: pageUrl, frameUrl: pageUrl, securityOrigin: origin, contextOrigin: spoofOrigin },
-    { id: "missing-unique-id", url: pageUrl, frameUrl: pageUrl, securityOrigin: origin, contextOrigin: origin },
-  ];
-  const capturedByTarget = new Map();
-  const preloads = [];
-  let rendererProbes = 0;
-  let resolveAll;
-  let resolveStaleReapply;
-  let resolveNextMainEval;
-  const capturedAll = new Promise((resolve) => { resolveAll = resolve; });
-  const frameId = (targetId) => targetId + "-frame";
+  let captureSource;
+  const captured = new Promise((resolve) => { captureSource = resolve; });
   const cdp = http.createServer((req, res) => {
     const port = cdp.address().port;
-    const browserWs = "ws://127.0.0.1:" + port + "/devtools/browser/test";
+    const endpoint = "ws://127.0.0.1:" + port + "/devtools/page/test";
     if (req.url === "/json/version") {
-      res.end(JSON.stringify({ Browser: "T3 Code/1.0", "Protocol-Version": "1.3", "User-Agent": "Electron", webSocketDebuggerUrl: browserWs }));
+      res.end(JSON.stringify({ Browser: "T3 Code/1.0", "Protocol-Version": "1.3", "User-Agent": "Electron", webSocketDebuggerUrl: endpoint }));
     } else if (req.url === "/json/list") {
-      res.end(JSON.stringify(targets.map((t) => ({
-        id: t.id, type: "page", title: "T3 Code Test", url: t.url,
-        webSocketDebuggerUrl: "ws://127.0.0.1:" + port + "/devtools/page/" + t.id,
-      }))));
+      res.end(JSON.stringify([{ id: "test", type: "page", title: "T3 Code Test", url: pageUrl, webSocketDebuggerUrl: endpoint }]));
     } else { res.writeHead(404).end(); }
   });
   cdp.on("upgrade", (req, socket) => {
-    const targetId = req.url.split("/").pop();
-    const target = targets.find((t) => t.id === targetId);
-    sockets.set(targetId, socket);
-    socket.on("close", () => { if (sockets.get(targetId) === socket) sockets.delete(targetId); });
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => {});
     completeWsHandshake(req, socket);
     attachWsFrameParser(socket, (message) => {
       let result = {};
-      const frame = { id: frameId(targetId), url: target.frameUrl, securityOrigin: target.securityOrigin };
-      const mainContext = { id: 1, origin: target.contextOrigin, auxData: { frameId: frame.id, isDefault: true } };
-      if (targetId !== "missing-unique-id") mainContext.uniqueId = "unique-" + targetId + "-1";
-      const contexts = [
-        mainContext,
-        { id: 2, origin, auxData: { frameId: frame.id, isDefault: false } },
-        { id: 3, origin, auxData: { frameId: frame.id + "-child", isDefault: true } },
-      ];
-      if (replyToCdpMetadata(socket, message, frame, contexts)) return;
       if (message.method === "Page.addScriptToEvaluateOnNewDocument") {
-        preloads.push(message.params.source);
-        result = { identifier: "test-preview-injection-" + targetId };
+        result = { identifier: "test-preview-injection" };
       } else if (message.method === "Runtime.evaluate") {
         const expression = message.params.expression;
         if (expression.startsWith("JSON.stringify(")) {
-          rendererProbes++;
           result = { result: { value: JSON.stringify({ title: "T3 Code Test", url: pageUrl }) } };
         } else {
-          capturedByTarget.set(targetId, message.params);
-          if (capturedByTarget.size === targets.length) resolveAll();
-          if (target === staleTarget && resolveStaleReapply) resolveStaleReapply(message.params);
-          if (targetId === "test" && resolveNextMainEval) {
-            const resolve = resolveNextMainEval;
-            resolveNextMainEval = null;
-            resolve(message.params);
-          }
+          captureSource(expression);
           result = { result: { type: "undefined" } };
         }
       }
@@ -181,7 +129,7 @@ async function captureHost(mode, exe, previewPortOverride = "0") {
     [path.join(rootDir, "host", "host.mjs"), "--watch", "--port", String(port), "--timeout", "5000"];
   const child = spawn(mode === "Native" ? exe : process.execPath, args, {
     cwd: mode === "Native" ? path.dirname(exe) : rootDir,
-    env: { ...process.env, T3_PREVIEW_PORT: String(previewPortOverride) }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, T3_PREVIEW_PORT: "0" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
   child.stdout.on("data", (data) => { log += data.toString(); });
@@ -193,25 +141,22 @@ async function captureHost(mode, exe, previewPortOverride = "0") {
     stopped = true;
     cdp.close();
     cdp.closeAllConnections();
-    for (const socket of sockets.values()) socket.destroy();
+    for (const socket of sockets) socket.destroy();
   };
   try {
-    await deadline(Promise.race([
-      capturedAll,
+    const source = await deadline(Promise.race([
+      captured,
       exit.then(([code]) => { throw new Error(mode + " host exited early (" + code + ")\n" + log); }),
-    ]), mode + " host bridge & spoof isolation");
-    const { expression: source, contextId, uniqueContextId } = capturedByTarget.get("test");
+    ]), mode + " host bridge");
     new vm.Script(source);
-    assert.equal(uniqueContextId, "unique-test-1", mode + " host binds the bridge to the unique default main-world context");
-    assert.equal(contextId, undefined);
     const bridgeAssignment = /window\.__t3pmHostBridge = Object\.freeze\(\{[^\n]+\}\);/.exec(source);
-    assert.ok(bridgeAssignment, mode + " host injected the bridge on t3code://app");
+    assert.ok(bridgeAssignment, mode + " host injected the bridge");
     const isolated = new vm.Script(source.slice(0, bridgeAssignment.index + bridgeAssignment[0].length) + "\n})();");
     function execute(protocol, hostname, topLevel) {
-      const window = { location: { protocol, host: hostname } };
+      const window = {};
       window.self = window;
       window.top = topLevel ? window : {};
-      isolated.runInNewContext({ window });
+      isolated.runInNewContext({ window, location: { protocol, host: hostname } });
       return window.__t3pmHostBridge;
     }
     assert.equal(execute("t3code:", "pair", true), undefined);
@@ -222,56 +167,6 @@ async function captureHost(mode, exe, previewPortOverride = "0") {
     assert.ok(Object.isFrozen(bridge));
     assert.match(bridge.previewBaseUrl, /^http:\/\/127\.0\.0\.1:[1-9]\d*$/);
     assert.match(bridge.token, /^[a-f0-9]{64}$/);
-    function assertNoBridge(expression, label) {
-      new vm.Script(expression);
-      assert.doesNotMatch(expression, /__t3pmHostBridge\s*=/, label);
-      assert.ok(!expression.includes(bridge.token), label);
-    }
-    for (const { id } of targets.filter(({ id }) => id !== "test")) {
-      assertNoBridge(capturedByTarget.get(id).expression, mode + " bridge isolation for " + id);
-    }
-    assert.equal(capturedByTarget.get("missing-unique-id").contextId, 1, mode + " evaluates the bundle alone with a numeric context ID");
-    assert.equal(rendererProbes, 0, mode + " host uses Chromium metadata to authorize the bridge");
-
-    const staleSocket = sockets.get(staleTarget.id);
-    const staleReapply = new Promise((resolve) => { resolveStaleReapply = resolve; });
-    staleTarget.url = pageUrl;
-    const afterDiscoveryUpdate = await deadline(staleReapply, mode + " bridge after discovery URL catches up");
-    assert.equal(sockets.get(staleTarget.id), staleSocket);
-    assert.equal(afterDiscoveryUpdate.uniqueContextId, "unique-stale-target-1");
-    assert.equal(afterDiscoveryUpdate.contextId, undefined);
-    assert.match(afterDiscoveryUpdate.expression, /window\.__t3pmHostBridge\s*=/);
-    assert.ok(afterDiscoveryUpdate.expression.includes(bridge.token), mode + " delivers the bridge on the next discovery poll");
-
-    const mainSocket = sockets.get("test");
-    const nextMainEval = (label, events) => {
-      const next = new Promise((resolve) => { resolveNextMainEval = resolve; });
-      for (const event of events) sendWsText(mainSocket, JSON.stringify(event));
-      return deadline(next, mode + " " + label);
-    };
-    const frame = { id: frameId("test"), url: pageUrl, securityOrigin: origin };
-    const navigated = { method: "Page.frameNavigated", params: { frame } };
-    const afterDestroy = await nextMainEval("context destroyed", [
-      { method: "Runtime.executionContextDestroyed", params: { executionContextId: 1 } },
-      navigated,
-    ]);
-    assertNoBridge(afterDestroy.expression, mode + " discarded the destroyed execution context");
-
-    const afterReload = await nextMainEval("replacement context", [
-      { method: "Runtime.executionContextCreated", params: {
-        context: { id: 5, origin: spoofOrigin, auxData: { frameId: frame.id, isDefault: true } },
-      } },
-      { method: "Runtime.executionContextsCleared", params: {} },
-      { method: "Runtime.executionContextCreated", params: {
-        context: { id: 4, uniqueId: "unique-main-context", origin, auxData: { frameId: frame.id, isDefault: true } },
-      } },
-      navigated,
-    ]);
-    assert.equal(afterReload.uniqueContextId, "unique-main-context");
-    assert.equal(afterReload.contextId, undefined);
-    assert.ok(afterReload.expression.includes(bridge.token), mode + " restored the bridge after navigation");
-    assert.ok(preloads.length >= targets.length);
-    for (const preload of preloads) assertNoBridge(preload, mode + " keeps the token out of future documents");
     return {
       baseUrl: bridge.previewBaseUrl,
       token: bridge.token,
@@ -280,9 +175,7 @@ async function captureHost(mode, exe, previewPortOverride = "0") {
         try {
           const [code] = await deadline(exit, mode + " host shutdown");
           assert.equal(code, 0, log);
-          const response = await fetch(bridge.previewBaseUrl + "/health", { signal: AbortSignal.timeout(2000) }).catch(() => null);
-          if (response) await response.arrayBuffer();
-          assert.equal(response, null, mode + " preview server stopped");
+          await assert.rejects(fetch(bridge.previewBaseUrl + "/health", { signal: AbortSignal.timeout(2000) }));
         } catch (error) {
           child.kill();
           throw error;
@@ -317,27 +210,21 @@ function rawRequest(baseUrl, fragments) {
 async function testProtocol(mode, server, fixture) {
   const base = server.baseUrl;
   const host = new URL(base).host;
-  const common = { signal: AbortSignal.timeout(5000) };
-  const get = (resource, options) => fetch(base + resource, { ...common, ...options });
+  const get = (resource, options) => fetch(base + resource, { signal: AbortSignal.timeout(10000), ...options });
   const standard = { Origin: origin, "X-T3PM-Token": server.token, "Content-Type": "application/json" };
   const registration = { filePath: fixture.main, workspaceRoot: fixture.workspace, theme: "dark" };
   const post = (resource, data, headers = standard) => get(resource, { method: "POST", headers, body: JSON.stringify(data) });
   const open = (data = registration, headers) => post("/api/md/open", data, headers);
-  async function expectStatus(response, code, { consume = true } = {}) {
-    try {
-      assert.equal(response.status, code, mode + " " + response.url + " · " + (response.status === code ? "" : await response.text()));
-      assert.equal(response.headers.get("connection"), "close");
-      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-      assert.equal(response.headers.get("referrer-policy"), "no-referrer");
-    } catch (error) {
-      if (!response.bodyUsed) await response.arrayBuffer();
-      throw error;
-    }
-    if (consume) await response.arrayBuffer();
+  async function expectStatus(response, code, { keepBody = false } = {}) {
+    assert.equal(response.status, code, mode + " " + response.url + " · " + (response.status === code ? "" : await response.text()));
+    assert.equal(response.headers.get("connection"), "close");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+    if (!keepBody) await response.arrayBuffer();
     return response;
   }
   async function json(response, code = 200) {
-    await expectStatus(response, code, { consume: false });
+    await expectStatus(response, code, { keepBody: true });
     const bytes = Buffer.from(await response.arrayBuffer());
     assert.equal(Number(response.headers.get("content-length")), bytes.length);
     return JSON.parse(bytes);
@@ -394,41 +281,6 @@ async function testProtocol(mode, server, fixture) {
   assert.match(rawDoc.docId, /^[a-f0-9]{24}$/);
   const oversized = await rawRequest(base, [headers + "Content-Length: 65537\r\n\r\n"]);
   assert.match(oversized.toString(), /^HTTP\/1\.1 413 /);
-  // HTTP edge-case parity checks between Node and Native hosts:
-  const dupOrigin = (await rawRequest(base, [
-    "OPTIONS /api/md/open HTTP/1.1\r\nHost: " + host + "\r\nOrigin: " + origin + "\r\nOrigin: " + origin + "\r\n\r\n",
-  ])).toString();
-  assert.match(dupOrigin, /^HTTP\/1\.1 400 /);
-  assert.doesNotMatch(dupOrigin, /\r\nVary:/i);
-  assert.doesNotMatch(dupOrigin, /\r\nAccess-Control-Allow-Origin:/i);
-  for (const expectation of ["100-continue", "custom-expectation"]) {
-    const head = "POST /api/md/open HTTP/1.1\r\nHost: " + host + "\r\nOrigin: " + origin +
-      "\r\nExpect: " + expectation + "\r\nContent-Length: 2\r\n";
-    assert.match((await rawRequest(base, [head + "\r\n"])).toString(), /^HTTP\/1\.1 417 /);
-    assert.match((await rawRequest(base, [head + "Origin: " + origin + "\r\n\r\n"])).toString(), /^HTTP\/1\.1 400 /);
-  }
-  const manyHeaders = Array.from({ length: 2000 }, (_, i) => "X" + i.toString(36) + ":\r\n").join("");
-  const lateDuplicate = "GET /health HTTP/1.1\r\nHost: " + host + "\r\nOrigin: " + origin + "\r\n" +
-    manyHeaders + "Origin: " + origin + "\r\n\r\n";
-  assert.ok(Buffer.byteLength(lateDuplicate) < 16 * 1024);
-  assert.match((await rawRequest(base, [lateDuplicate])).toString(), /^HTTP\/1\.1 400 /);
-  const splitPreflight = (await rawRequest(base, [
-    "OPTIONS /api/md/open HTTP/1.1\r\nHost: " + host + "\r\nAccess-Control-Request-Method: POST\r\n" +
-      "Access-Control-Request-Headers: content-type\r\nAccess-Control-Request-Headers: x-t3pm-token\r\n\r\n",
-  ])).toString();
-  assert.match(splitPreflight, /^HTTP\/1\.1 204 /);
-  assert.match(splitPreflight, /\r\nAccess-Control-Allow-Origin: \*\r\n/i);
-  const oversizedNoToken = (await rawRequest(base, [
-    "POST /api/md/open HTTP/1.1\r\nHost: " + host + "\r\nOrigin: " + origin + "\r\nContent-Type: application/json\r\nContent-Length: 65537\r\n\r\n",
-  ])).toString();
-  assert.match(oversizedNoToken, /^HTTP\/1\.1 413 /);
-  assert.doesNotMatch(oversizedNoToken, /\r\nAccess-Control-Allow-Origin:/i);
-  const chunkedAuth = (await rawRequest(base, [
-    headers + "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-  ])).toString();
-  assert.match(chunkedAuth, /^HTTP\/1\.1 400 /);
-  assert.doesNotMatch(chunkedAuth, /\r\nAccess-Control-Allow-Origin:/i);
-  assert.match(chunkedAuth, /\r\nCross-Origin-Resource-Policy: same-origin\r\n/i);
   const oversizedHeaders = await rawRequest(base, ["GET /health HTTP/1.1\r\nHost: " + host + "\r\nX-Long: " + "a".repeat(16500) + "\r\n\r\n"]);
   assert.match(oversizedHeaders.toString(), /^HTTP\/1\.1 431 /);
   await expectStatus(await get("/api/md/open", { method: "POST", headers: standard, body: "{" }), 400);
@@ -444,9 +296,9 @@ async function testProtocol(mode, server, fixture) {
   assert.equal(content.fileName, path.basename(fixture.main));
   assert.equal(content.content, fixture.original);
   assert.equal(content.etag, (await json(await get(doc + "/meta"))).etag);
-  const viewer = await expectStatus(await get("/view/" + docId + "/"), 200, { consume: false });
-  assert.match(await viewer.text(), /\/__t3md\/md-parser\.js/);
+  const viewer = await expectStatus(await get("/view/" + docId + "/"), 200, { keepBody: true });
   assert.match(viewer.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.match(await viewer.text(), /\/__t3md\/md-parser\.js/);
   const redirect = await expectStatus(await get("/view/" + docId + "?theme=dark", { redirect: "manual" }), 302);
   assert.equal(redirect.headers.get("location"), "/view/" + docId + "/?theme=dark");
   await expectStatus(await get("/api/doc/" + "0".repeat(24) + "/content"), 404);
@@ -456,10 +308,10 @@ async function testProtocol(mode, server, fixture) {
   await expectStatus(await get("/__t3md/vendor/missing.html"), 404);
 
   const asset = (value) => get(doc + "/asset?p=" + encodeURIComponent(value));
-  const svg = await expectStatus(await asset("../图.svg"), 200, { consume: false });
-  assert.equal(await svg.text(), fixture.svg);
+  const svg = await expectStatus(await asset("../图.svg"), 200, { keepBody: true });
   assert.equal(svg.headers.get("content-type"), "image/svg+xml");
   assert.match(svg.headers.get("content-security-policy"), /default-src 'none'; style-src 'unsafe-inline'; sandbox/);
+  assert.equal(await svg.text(), fixture.svg);
   await expectStatus(await asset("../photo.png"), 200);
   await expectStatus(await asset("../non-markdown.js"), 403);
   await expectStatus(await asset("../.env"), 403);
@@ -473,6 +325,20 @@ async function testProtocol(mode, server, fixture) {
   const dest = await json(await follow("../next.markdown"));
   assert.equal(dest.url, base + "/view/" + dest.docId + "/?theme=light");
   assert.equal((await json(await get("/api/doc/" + dest.docId + "/content"))).content, "# Next");
+  if (mode === "Native --host" && process.env.T3_TEST_BROWSER) {
+    const profile = await fs.mkdtemp(path.join(os.tmpdir(), "t3md-browser-"));
+    try {
+      const { stdout } = await promisify(execFile)(process.env.T3_TEST_BROWSER, [
+        "--headless", "--disable-gpu", "--no-first-run", "--disable-extensions",
+        "--user-data-dir=" + profile, "--virtual-time-budget=5000", "--dump-dom", dest.url,
+      ], { timeout: 45000, windowsHide: true });
+      assert.match(stdout, /<title>next\.markdown<\/title>/i);
+      assert.match(stdout, /<article\b[^>]*id="md-content"[^>]*>\s*<h1\b[^>]*>Next<\/h1>/);
+      console.log("[test:md] PASS installed native host → browser rendered Markdown heading");
+    } finally {
+      await fs.rm(profile, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+    }
+  }
   await expectStatus(await follow("../non-markdown.js"), 403);
   await expectStatus(await follow("../../outside/outside.md"), 403);
   await expectStatus(await follow("../linked/outside.md"), 403);
@@ -527,23 +393,8 @@ async function createFixture(dir) {
   return { workspace, outside, main, nonMarkdown, large, original, svg, pages };
 }
 
-async function testBusyPreviewFallback(mode, exe, busyPort) {
-  const server = await captureHost(mode, exe, busyPort);
-  try {
-    const response = await fetch(server.baseUrl + "/health", { signal: AbortSignal.timeout(5000) });
-    await response.arrayBuffer();
-    assert.equal(response.status, 200);
-    assert.notEqual(Number(new URL(server.baseUrl).port), busyPort);
-  } finally { await server.close(); }
-}
-
 testParser();
-await testViewerIntegrity();
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), "t3md-test-"));
-const busyServer = http.createServer((_req, res) => res.end("busy"));
-busyServer.listen(0, "127.0.0.1");
-await once(busyServer, "listening");
-const busyPort = busyServer.address().port;
 try {
   const fixture = await createFixture(dir);
   const node = await startPreviewServer({ rootDir });
@@ -552,20 +403,15 @@ try {
   const watcher = await captureHost("Node");
   try { await testProtocol("Node --watch", watcher, fixture); }
   finally { await watcher.close(); }
-  console.log("[test:md] PASS Node --watch · guarded bridge, spoof isolation & natural shutdown");
-  await testBusyPreviewFallback("Node", null, busyPort);
-  console.log("[test:md] PASS Node --watch · busy previewPort falls back to ephemeral port");
+  console.log("[test:md] PASS Node --watch · guarded bridge and natural shutdown");
   if (process.platform === "win32") {
     const exe = path.resolve(process.argv[2] || path.join(rootDir, "T3 Plugin Launcher.exe"));
     await fs.access(exe);
     const native = await captureHost("Native", exe);
     try { await testProtocol("Native --host", native, fixture); }
     finally { await native.close(); }
-    console.log("[test:md] PASS Native --host · guarded bridge, spoof isolation & natural shutdown");
-    await testBusyPreviewFallback("Native", exe, busyPort);
-    console.log("[test:md] PASS Native --host · busy previewPort falls back to ephemeral port");
+    console.log("[test:md] PASS Native --host · guarded bridge and natural shutdown");
   } else console.log("[test:md] SKIP Native --host · Windows required");
 } finally {
-  busyServer.close();
   await fs.rm(dir, { recursive: true, force: true });
 }

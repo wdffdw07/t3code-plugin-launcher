@@ -27,30 +27,19 @@
     { url: "/__t3md/vendor/" + local },
     ...cdn.map((base) => ({ url: base + remote, integrity })),
   ];
-  const highlightScript = files("highlight/highlight.min.js", "@highlightjs/cdn-assets@11.12.0/highlight.min.js",
-    "sha384-wjfDDhOPPdjtva8vWBhWeVprSpmxisEu5aYT3q1JyACqXpdKpo3PWZTMVq24MBix");
-  const highlightStyles = {
-    light: files("highlight/styles/github.min.css", "@highlightjs/cdn-assets@11.12.0/styles/github.min.css",
-      "sha384-eFTL69TLRZTkNfYZOLM+G04821K1qZao/4QLJbet1pP4tcF+fdXq/9CdqAbWRl/L"),
-    dark: files("highlight/styles/github-dark.min.css", "@highlightjs/cdn-assets@11.12.0/styles/github-dark.min.css",
-      "sha384-wH75j6z1lH97ZOpMOInqhgKzFkAInZPPSPlZpYKYTOqsaizPvhQZmAtLcPKXpLyH"),
-  };
+  const highlightScript = files("highlight/highlight.min.js", "@highlightjs/cdn-assets@11.12.0/highlight.min.js");
   const katexScript = files("katex/katex.min.js", "katex@0.19.1/dist/katex.min.js",
     "sha384-a1WQdjRj162i159OYq041X6I4K8NenkrI09LlPmiHg0YOb7CR+wJOraXwK9abpnE");
   const katexStyle = files("katex/katex.min.css", "katex@0.19.1/dist/katex.min.css",
     "sha384-WwGtaC6ywCHxA5cstpj/3+xIZvTez8dq2IcBQaXRkenHZ7FVVq1ZROtURwfbtTlG");
-  const mermaidScript = files("mermaid/mermaid.min.js", "mermaid@11.17.2/dist/mermaid.min.js",
-    "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2");
+  const mermaidScript = files("mermaid/mermaid.esm.min.mjs", "mermaid@12.4.1/dist/mermaid.esm.min.mjs");
 
   function loadResource(resource, type) {
     const key = type + ":" + resource.url;
     if (resources.has(key)) return resources.get(key);
-    if (/^https?:\/\//i.test(resource.url) && !resource.integrity) {
-      return Promise.reject(new Error("Missing SRI integrity for remote resource"));
-    }
     const pending = new Promise((resolve, reject) => {
       let element;
-      const timer = setTimeout(() => fail(new Error("Resource timed out")), 8000);
+      const timer = setTimeout(() => fail(new Error("Resource timed out")), 6000);
       function fail(error) {
         clearTimeout(timer);
         element?.remove();
@@ -59,6 +48,10 @@
       function done(value) {
         clearTimeout(timer);
         resolve(value);
+      }
+      if (type === "module") {
+        import(resource.url).then((module) => done(module.default), fail);
+        return;
       }
       element = document.createElement(type === "style" ? "link" : "script");
       if (resource.integrity) {
@@ -246,8 +239,8 @@
     }
 
     async function setHighlightTheme(version = themeVersion) {
-      const candidates = root.dataset.theme === "dark" ? highlightStyles.dark : highlightStyles.light;
-      const style = await loadResourceWithFallback(candidates, "style",
+      const file = root.dataset.theme === "dark" ? "github-dark.min.css" : "github.min.css";
+      const style = await loadResourceWithFallback(files("highlight/styles/" + file, "@highlightjs/cdn-assets@11.12.0/styles/" + file), "style",
         (element) => {
           if (element !== activeHighlight) element.disabled = true;
           return element;
@@ -279,7 +272,7 @@
       if (!elements.length) return;
       diagrams = diagrams.catch(() => {}).then(async () => {
         if (version !== renderVersion || theme !== themeVersion) return;
-        const engine = await loadResourceWithFallback(mermaidScript, "script", () => globalThis.mermaid);
+        const engine = await loadResourceWithFallback(mermaidScript, "module");
         if (version !== renderVersion || theme !== themeVersion) return;
         if (!engine) {
           for (const element of elements) enhancementStatus(element, "Diagram renderer unavailable");

@@ -530,14 +530,6 @@ internal static class TargetEligibility
         return false;
     }
 
-    public static bool IsTrustedPreviewBridgeUrl(string url)
-    {
-        if (string.IsNullOrEmpty(url)) return false;
-        Uri u;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
-        return IsT3CustomScheme(u.Scheme) && string.Equals(u.Authority, "app", StringComparison.OrdinalIgnoreCase);
-    }
-
     public static bool IsEligibleT3Target(string title, string url)
     {
         if (!IsEligiblePageUrl(url)) return false;
@@ -609,17 +601,17 @@ internal static class TargetEligibility
         sb.AppendLine("  const __pinnedOrigin = " + ser.Serialize(pinnedOriginKey) + ";");
         if (pinnedOriginKey.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("  if (window.location.protocol !== 'file:' || !window.location.href.toLowerCase().startsWith(__pinnedOrigin)) return;");
+            sb.AppendLine("  if (String(location.protocol || '').toLowerCase() !== 'file:' || !String(location.href || '').toLowerCase().startsWith(__pinnedOrigin)) return;");
         }
         else if (pinnedOriginKey.StartsWith("t3code://", StringComparison.OrdinalIgnoreCase) ||
                  pinnedOriginKey.StartsWith("t3code-dev://", StringComparison.OrdinalIgnoreCase) ||
                  pinnedOriginKey.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("  if (window.location.protocol + '//' + window.location.host !== __pinnedOrigin) return;");
+            sb.AppendLine("  if ((String(location.protocol || '').toLowerCase() + '//' + String(location.host || '').toLowerCase()) !== __pinnedOrigin) return;");
         }
         else
         {
-            sb.AppendLine("  if (window.location.origin !== __pinnedOrigin) return;");
+            sb.AppendLine("  if (String(location.origin || '').toLowerCase() !== __pinnedOrigin) return;");
         }
         sb.AppendLine(rawBundle);
         sb.AppendLine("})();");
@@ -696,15 +688,6 @@ internal static class TargetEligibility
 /// </summary>
 internal sealed class NativeTargetSession : IDisposable
 {
-    private sealed class ExecutionContext
-    {
-        public int Id;
-        public string FrameId;
-        public string Origin;
-        public bool IsDefault;
-        public string UniqueId;
-    }
-
     private readonly CdpTargetInfo _target;
     private readonly Action<string> _onClosed;
     private readonly Action<string, string, string> _onMainFrameNavigated;
@@ -714,25 +697,12 @@ internal sealed class NativeTargetSession : IDisposable
     private readonly object _pendingLock = new object();
     private readonly Dictionary<int, TaskCompletionSource<Dictionary<string, object>>> _pending =
         new Dictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
-    private readonly object _contextsLock = new object();
-    private readonly Dictionary<int, ExecutionContext> _contexts = new Dictionary<int, ExecutionContext>();
     private int _nextId;
     private string _newDocScriptId;
-    private volatile string _pinnedOriginKey;
-    private string _mainFrameId;
-    private int _contextRevision;
-    private int _appliedContextRevision;
-    private bool _bridgeDelivered;
-    private string _lastTargetUrl = "";
+    private string _pinnedOriginKey;
     private int _closed;
 
     public bool IsClosed { get { return Volatile.Read(ref _closed) != 0 || _ws.State != WebSocketState.Open; } }
-
-    public bool NeedsReapply(string targetUrl, bool hasBridge)
-    {
-        return Volatile.Read(ref _contextRevision) != Volatile.Read(ref _appliedContextRevision) ||
-            (hasBridge && !_bridgeDelivered && _lastTargetUrl != targetUrl && TargetEligibility.IsTrustedPreviewBridgeUrl(targetUrl));
-    }
 
     public NativeTargetSession(
         CdpTargetInfo target,
@@ -752,10 +722,9 @@ internal sealed class NativeTargetSession : IDisposable
             await _ws.ConnectAsync(new Uri(_target.WsUrl), openCts.Token);
         }
 
-        // Start receiving CDP replies and lifecycle events before enabling the domains.
+        // Start background receive loop to resolve CDP command replies and watch Page.frameNavigated.
         var unused = Task.Run((Func<Task>)ReceiveLoopAsync);
         await SendAsync("Page.enable", new Dictionary<string, object>());
-        await SendAsync("Runtime.enable", new Dictionary<string, object>());
     }
 
     private async Task ReceiveLoopAsync()
@@ -817,9 +786,23 @@ internal sealed class NativeTargetSession : IDisposable
                                 }
                             }
                         }
-                        else
+                        else if (msg.ContainsKey("method") &&
+                                 string.Equals(Convert.ToString(msg["method"]), "Page.frameNavigated", StringComparison.Ordinal))
                         {
-                            HandleEvent(GetField(msg, "method") as string, GetField(msg, "params") as Dictionary<string, object>);
+                            var p = msg.ContainsKey("params") ? msg["params"] as Dictionary<string, object> : null;
+                            var frame = p != null && p.ContainsKey("frame") ? p["frame"] as Dictionary<string, object> : null;
+                            if (frame != null)
+                            {
+                                bool isSubframe = frame.ContainsKey("parentId") && frame["parentId"] != null &&
+                                                  !string.IsNullOrEmpty(Convert.ToString(frame["parentId"]));
+                                if (!isSubframe && _onMainFrameNavigated != null)
+                                {
+                                    var frameUrl = frame.ContainsKey("url") && frame["url"] != null
+                                        ? Convert.ToString(frame["url"])
+                                        : "";
+                                    _onMainFrameNavigated(_target.Id, frameUrl, _pinnedOriginKey ?? "");
+                                }
+                            }
                         }
                     }
                     catch
@@ -836,66 +819,6 @@ internal sealed class NativeTargetSession : IDisposable
         finally
         {
             CloseInternal();
-        }
-    }
-
-    private static object GetField(Dictionary<string, object> data, string name)
-    {
-        object value;
-        return data != null && data.TryGetValue(name, out value) ? value : null;
-    }
-
-    private void HandleEvent(string method, Dictionary<string, object> parameters)
-    {
-        if (method == "Page.frameNavigated")
-        {
-            var frame = GetField(parameters, "frame") as Dictionary<string, object>;
-            if (frame == null || !string.IsNullOrEmpty(GetField(frame, "parentId") as string)) return;
-            lock (_contextsLock)
-            {
-                _mainFrameId = GetField(frame, "id") as string;
-                Interlocked.Increment(ref _contextRevision);
-            }
-            if (_onMainFrameNavigated != null)
-                _onMainFrameNavigated(_target.Id, GetField(frame, "url") as string, _pinnedOriginKey ?? "");
-            return;
-        }
-
-        lock (_contextsLock)
-        {
-            switch (method)
-            {
-                case "Runtime.executionContextCreated":
-                    var data = GetField(parameters, "context") as Dictionary<string, object>;
-                    var aux = GetField(data, "auxData") as Dictionary<string, object>;
-                    var id = GetField(data, "id");
-                    var isDefault = GetField(aux, "isDefault");
-                    if (!(id is int) || !object.Equals(isDefault, true)) break;
-                    var context = new ExecutionContext
-                    {
-                        Id = (int)id,
-                        FrameId = GetField(aux, "frameId") as string,
-                        Origin = GetField(data, "origin") as string,
-                        IsDefault = (bool)isDefault,
-                        UniqueId = GetField(data, "uniqueId") as string
-                    };
-                    _contexts[context.Id] = context;
-                    if (context.FrameId == _mainFrameId) Interlocked.Increment(ref _contextRevision);
-                    break;
-                case "Runtime.executionContextDestroyed":
-                    var destroyedId = GetField(parameters, "executionContextId");
-                    ExecutionContext destroyed;
-                    if (destroyedId is int && _contexts.TryGetValue((int)destroyedId, out destroyed))
-                    {
-                        _contexts.Remove(destroyed.Id);
-                        if (destroyed.FrameId == _mainFrameId) Interlocked.Increment(ref _contextRevision);
-                    }
-                    break;
-                case "Runtime.executionContextsCleared":
-                    _contexts.Clear();
-                    Interlocked.Increment(ref _contextRevision);
-                    break;
-            }
         }
     }
 
@@ -966,35 +889,50 @@ internal sealed class NativeTargetSession : IDisposable
         catch { }
     }
 
-    public async Task<bool> ApplyBundleAsync(string source, CdpTargetInfo target, string hostBridgeSnippet)
+    public async Task<bool> ApplyBundleAsync(string source, string fallbackTitle)
     {
-        // Keep context events during this apply visible to the next sync.
-        Volatile.Write(ref _appliedContextRevision, Volatile.Read(ref _contextRevision));
-        var targetUrl = target.Url ?? "";
-        _lastTargetUrl = targetUrl;
-        var result = await SendAsync("Page.getFrameTree", new Dictionary<string, object>());
-        var frameTree = GetField(result, "frameTree") as Dictionary<string, object>;
-        var mainFrame = GetField(frameTree, "frame") as Dictionary<string, object>;
-        var frameId = GetField(mainFrame, "id") as string;
-        var liveUrl = GetField(mainFrame, "url") as string;
-        var securityOrigin = GetField(mainFrame, "securityOrigin") as string;
-        var pinnedOrigin = TargetEligibility.ComputePinnedOriginKey(liveUrl);
-        if (string.IsNullOrEmpty(frameId) || string.IsNullOrEmpty(pinnedOrigin) ||
-            !TargetEligibility.IsEligibleT3Target(target.Title, liveUrl))
+        var probe = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
         {
-            _bridgeDelivered = false;
+            { "expression", "JSON.stringify({ url: location.href || '', title: document.title || '' })" },
+            { "returnByValue", true }
+        });
+
+        string liveUrl = "";
+        string liveTitle = "";
+        if (probe.ContainsKey("result"))
+        {
+            var r = probe["result"] as Dictionary<string, object>;
+            if (r != null && r.ContainsKey("value") && r["value"] != null)
+            {
+                var raw = Convert.ToString(r["value"]);
+                try
+                {
+                    var ser = new JavaScriptSerializer();
+                    var parsed = ser.DeserializeObject(raw) as Dictionary<string, object>;
+                    if (parsed != null)
+                    {
+                        if (parsed.ContainsKey("url") && parsed["url"] != null) liveUrl = Convert.ToString(parsed["url"]);
+                        if (parsed.ContainsKey("title") && parsed["title"] != null) liveTitle = Convert.ToString(parsed["title"]);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        var effectiveTitle = !string.IsNullOrEmpty(liveTitle) ? liveTitle : (fallbackTitle ?? "");
+        var pinnedOrigin = TargetEligibility.ComputePinnedOriginKey(liveUrl);
+        if (string.IsNullOrEmpty(pinnedOrigin) || !TargetEligibility.IsEligibleT3Target(effectiveTitle, liveUrl))
+        {
             _pinnedOriginKey = null;
             await ClearRegisteredScriptAsync();
             return false;
         }
 
-        lock (_contextsLock) { _mainFrameId = frameId; }
         _pinnedOriginKey = pinnedOrigin;
         var guardedSource = TargetEligibility.WrapBundleWithPinnedOriginGuard(source, pinnedOrigin);
 
         await ClearRegisteredScriptAsync();
 
-        // Future documents receive the bundle only. The bridge requires a verified live context.
         var added = await SendAsync("Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
         {
             { "source", guardedSource }
@@ -1004,46 +942,16 @@ internal sealed class NativeTargetSession : IDisposable
             _newDocScriptId = Convert.ToString(added["identifier"]);
         }
 
-        ExecutionContext context = null;
-        lock (_contextsLock)
+        var evalRes = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
         {
-            foreach (var candidate in _contexts.Values)
-            {
-                if (!candidate.IsDefault || candidate.FrameId != frameId) continue;
-                if (context != null)
-                {
-                    context = null;
-                    break;
-                }
-                context = candidate;
-            }
-        }
-        bool hasUniqueContextId = context != null && !string.IsNullOrEmpty(context.UniqueId);
-        bool canSendBridge = !string.IsNullOrEmpty(hostBridgeSnippet) && hasUniqueContextId && context.Origin == pinnedOrigin &&
-            TargetEligibility.IsTrustedPreviewBridgeUrl(liveUrl) && TargetEligibility.IsTrustedPreviewBridgeUrl(targetUrl) &&
-            TargetEligibility.ComputePinnedOriginKey(targetUrl) == pinnedOrigin &&
-            (string.IsNullOrEmpty(securityOrigin) || securityOrigin == pinnedOrigin);
-        var expression = canSendBridge
-            ? TargetEligibility.WrapBundleWithPinnedOriginGuard(hostBridgeSnippet + "\n" + source, pinnedOrigin)
-            : guardedSource;
-        var evaluateParams = new Dictionary<string, object>
-        {
-            { "expression", expression },
+            { "expression", guardedSource },
             { "awaitPromise", false },
             { "returnByValue", true }
-        };
-        // Chromium's unique ID cannot be recycled across processes during navigation.
-        if (context != null)
-        {
-            if (hasUniqueContextId) evaluateParams.Add("uniqueContextId", context.UniqueId);
-            else evaluateParams.Add("contextId", context.Id);
-        }
-        var evalRes = await SendAsync("Runtime.evaluate", evaluateParams);
+        });
         if (evalRes.ContainsKey("exceptionDetails") && evalRes["exceptionDetails"] != null)
         {
             throw new Exception("Bundle runtime evaluation error");
         }
-        _bridgeDelivered = canSendBridge;
         return true;
     }
 
@@ -1327,18 +1235,9 @@ internal sealed class NativePreviewServer : IDisposable
             string name = lines[i].Substring(0, colon);
             string value = lines[i].Substring(colon + 1).Trim(' ', '\t');
             if (!Regex.IsMatch(name, @"\A[!#$%&'*+.^_\x60|~0-9A-Za-z-]+\z") ||
-                Regex.IsMatch(value, @"[\x00-\x08\x0A-\x1F\x7F]"))
+                Regex.IsMatch(value, @"[\x00-\x08\x0A-\x1F\x7F]") || req.Headers.ContainsKey(name))
                 throw new PreviewError(400, "Invalid request header");
-            if (req.Headers.ContainsKey(name))
-            {
-                if (!string.Equals(name, "Access-Control-Request-Headers", StringComparison.OrdinalIgnoreCase))
-                    throw new PreviewError(400, "Invalid request header");
-                req.Headers[name] = req.Headers[name] + ", " + value;
-            }
-            else
-            {
-                req.Headers.Add(name, value);
-            }
+            req.Headers.Add(name, value);
         }
         if (req.Header("Expect") != null) throw new PreviewError(417, "Expect is not supported");
         if (req.Header("Transfer-Encoding") != null) throw new PreviewError(400, "Content-Length required");
@@ -1802,14 +1701,6 @@ internal sealed class NativePluginHost
         catch { }
     }
 
-    private string BuildHostBridgeSnippet()
-    {
-        var preview = _preview;
-        if (preview == null) return "";
-        var bridge = new JavaScriptSerializer().Serialize(new { previewBaseUrl = preview.BaseUrl, token = preview.Token, version = 1 });
-        return "  window.__t3pmHostBridge = Object.freeze(" + bridge + ");";
-    }
-
     private string BuildBundle()
     {
         var runtimePath = System.IO.Path.Combine(_baseDir, "runtime", "manager.js");
@@ -1817,6 +1708,12 @@ internal sealed class NativePluginHost
         var sb = new StringBuilder(65536);
 
         sb.AppendLine("  window.__t3CodePlusMode = \"desktop\";");
+        var preview = _preview;
+        if (preview != null)
+        {
+            var bridge = new JavaScriptSerializer().Serialize(new { previewBaseUrl = preview.BaseUrl, token = preview.Token, version = 1 });
+            sb.AppendLine("  window.__t3pmHostBridge = Object.freeze(" + bridge + ");");
+        }
         sb.AppendLine("  /* === T3 Code Plugin Launcher Runtime === */");
         sb.AppendLine(File.ReadAllText(runtimePath, Encoding.UTF8));
 
@@ -1987,7 +1884,6 @@ internal sealed class NativePluginHost
             if (eligibleTargets.Count == 0) return 0;
 
             var source = BuildBundle();
-            var hostBridgeSnippet = BuildHostBridgeSnippet();
             int injected = 0;
 
             foreach (var target in eligibleTargets)
@@ -2019,11 +1915,11 @@ internal sealed class NativePluginHost
                     }
                 }
 
-                if (isNew || forceReapplyExisting || session.NeedsReapply(target.Url, !string.IsNullOrEmpty(hostBridgeSnippet)))
+                if (isNew || forceReapplyExisting)
                 {
                     try
                     {
-                        if (await session.ApplyBundleAsync(source, target, hostBridgeSnippet))
+                        if (await session.ApplyBundleAsync(source, target.Title))
                         {
                             injected++;
                             Log("Injected target " + target.Id + " (" + target.Url + ")");
@@ -2127,19 +2023,8 @@ internal sealed class NativePluginHost
                 try { _preview = new NativePreviewServer(_baseDir, _previewPort); }
                 catch (SocketException ex)
                 {
-                    Log("Preview port " + _previewPort + " unavailable (" + ex.Message + "); retrying ephemeral port.");
-                    if (_previewPort != 0)
-                    {
-                        try { _preview = new NativePreviewServer(_baseDir, 0); }
-                        catch (SocketException retryEx)
-                        {
-                            Log("Markdown preview disabled; continuing with CDP plugins: " + retryEx.Message);
-                        }
-                    }
-                    else
-                    {
-                        Log("Markdown preview disabled; continuing with CDP plugins.");
-                    }
+                    Log("Could not start Markdown preview: " + ex.Message);
+                    return 1;
                 }
 
                 // Initial rapid attach window (up to 25 seconds, 80ms polling).

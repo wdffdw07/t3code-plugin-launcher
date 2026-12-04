@@ -41,28 +41,6 @@ class HttpError extends Error {
   }
 }
 
-function validateDuplicateHeaders(req) {
-  const seen = new Set();
-  const raw = Array.isArray(req.rawHeaders) ? req.rawHeaders : [];
-  for (let i = 0; i < raw.length; i += 2) {
-    const lower = String(raw[i] || "").toLowerCase();
-    if (seen.has(lower) && lower !== "access-control-request-headers") {
-      throw new HttpError(400, "Invalid request header");
-    }
-    seen.add(lower);
-  }
-}
-
-function validateRequestFraming(req) {
-  if (req.headers.expect !== undefined) throw new HttpError(417, "Expect is not supported");
-  if (req.headers["transfer-encoding"] !== undefined) throw new HttpError(400, "Content-Length required");
-  const declared = req.headers["content-length"];
-  if (declared !== undefined) {
-    if (!/^[0-9]+$/.test(String(declared))) throw new HttpError(400, "Invalid Content-Length");
-    if (Number(declared) > maxBody) throw new HttpError(413, "Request body too large");
-  }
-}
-
 function validStrippedPreflight(req) {
   if (String(req.headers["access-control-request-method"] || "").toUpperCase() !== "POST") return false;
   const requested = String(req.headers["access-control-request-headers"] || "");
@@ -100,14 +78,21 @@ function relativePath(value) {
   return pathParts(value) && !/^(?:[\\/]|[a-z][\w+.-]*:)/i.test(value);
 }
 
+async function checkWindowsAlias(input, resolved) {
+  if (process.platform !== "win32" || !path.relative(input, resolved)) return;
+  // realpath also expands ordinary DOS short names, e.g. the CI runner's TEMP.
+  for (let current = input; ; current = path.dirname(current)) {
+    if ((await fs.lstat(current)).isSymbolicLink()) throw new HttpError(403, "Linked paths are not supported");
+    if (current === path.dirname(current)) break;
+  }
+}
+
 async function canonicalFile(candidate, root, missingStatus = 404) {
   if (root && !within(root, candidate)) throw new HttpError(403, "Path is outside the preview root");
   try {
     const resolved = await fs.realpath(candidate);
     if (root && !within(root, resolved)) throw new HttpError(403, "Path is outside the preview root");
-    if (process.platform === "win32" && path.relative(candidate, resolved)) {
-      throw new HttpError(403, "Linked paths are not supported");
-    }
+    await checkWindowsAlias(candidate, resolved);
     const stat = await fs.stat(resolved);
     if (!stat.isFile()) throw new HttpError(missingStatus, "File not found");
     return { resolved, stat };
@@ -221,9 +206,7 @@ export async function startPreviewServer({ rootDir, port = 0 }) {
     } catch {
       throw new HttpError(400, "Invalid workspace root");
     }
-    if (process.platform === "win32" && path.relative(requestedRoot, root)) {
-      throw new HttpError(403, "Linked paths are not supported");
-    }
+    await checkWindowsAlias(requestedRoot, root);
     const { resolved, stat } = await canonicalFile(path.join(root, path.relative(requestedRoot, candidate)), root, 400);
     if (!markdown.test(resolved)) throw new HttpError(403, "Linked file is not Markdown");
     checkDocumentSize(stat);
@@ -252,8 +235,6 @@ export async function startPreviewServer({ rootDir, port = 0 }) {
   }
 
   async function route(req, res) {
-    validateDuplicateHeaders(req);
-    validateRequestFraming(req);
     if (req.headers.host !== localHost) throw new HttpError(403, "Invalid Host header");
     const [, routePath, query = ""] = /^(\/[^?]*)(\?.*)?$/.exec(req.url) || [];
     if (!routePath || routePath.startsWith("//") || /[\\#]/.test(req.url)) throw new HttpError(400, "Invalid request target");
@@ -368,15 +349,8 @@ export async function startPreviewServer({ rootDir, port = 0 }) {
       sendJson(res, err.status || 500, { ok: false, error: err.status ? err.message : "Preview request failed" });
     });
   });
-  // This server property disables the parser's count limit; maxHeaderSize still caps bytes.
-  server.maxHeadersCount = 0;
-  const rejectExpectation = (req, res) => {
+  const rejectExpectation = (_req, res) => {
     for (const [header, value] of Object.entries(securityHeaders)) res.setHeader(header, value);
-    try {
-      validateDuplicateHeaders(req);
-    } catch (err) {
-      return sendJson(res, err.status, { ok: false, error: err.message });
-    }
     sendJson(res, 417, { ok: false, error: "Expect is not supported" });
   };
   server.on("checkContinue", rejectExpectation);
