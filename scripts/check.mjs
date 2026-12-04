@@ -18,9 +18,13 @@ const rootDir = path.resolve(__dirname, "..");
 const jsFiles = [
   "runtime/manager.js",
   "host/host.mjs",
+  "host/preview-server.mjs",
+  "preview/md-parser.js",
+  "preview/viewer.js",
   "scripts/build-web.mjs",
   "scripts/check.mjs",
   "scripts/smoke-native-host.mjs",
+  "scripts/test-md-preview.mjs",
   "web/extension/bundle.js",
   "web/userscript/t3code-plugin-launcher.user.js",
   ...listPluginFiles().map((p) => path.join("plugins", p.name)),
@@ -32,6 +36,12 @@ for (const rel of jsFiles) {
     throw new Error(`Missing expected file: ${rel}`);
   }
   execFileSync(process.execPath, ["--check", full], { stdio: "inherit" });
+}
+const previewAssets = ["preview/viewer.html", "preview/viewer.css", "preview/favicon.svg"];
+for (const rel of previewAssets) {
+  if (!fs.statSync(path.join(rootDir, rel), { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Missing expected file: ${rel}`);
+  }
 }
 
 // Validate JSON manifests & version consistency across package.json, extension manifest, and Windows installer
@@ -92,6 +102,7 @@ new Function(source);
 const forbidden = /C:\\Users\\ASUS|C:\/Users\/ASUS/i;
 const scanFiles = [
   ...jsFiles,
+  ...previewAssets,
   "launcher/Launcher.cs",
   "launcher/build-launcher.ps1",
   "launcher/start.ps1",

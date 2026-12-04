@@ -29,7 +29,7 @@ if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 Copy-Item $launcherExe, (Join-Path $rootDir "LICENSE"), (Join-Path $rootDir "README.md"), (Join-Path $rootDir "package.json") $stageDir\
-foreach ($folder in @("runtime", "plugins", "host", "assets", "web", "scripts", "demo")) {
+foreach ($folder in @("runtime", "plugins", "host", "preview", "assets", "web", "scripts", "demo")) {
   Copy-Item -Recurse (Join-Path $rootDir $folder) (Join-Path $stageDir $folder)
 }
 
@@ -37,8 +37,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
 # 3. Compile single-file WPF Installer EXE embedding payload.zip + icon.png!
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$fw = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
+$csc = Join-Path $fw "csc.exe"
 $wpf = Join-Path $fw "WPF"
 
 $cscArgs = @(

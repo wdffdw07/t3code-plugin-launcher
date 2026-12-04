@@ -37,6 +37,9 @@ jobs:
       - name: Smoke-test native .NET & Node CDP hosts (PID ownership, redirects, mixed targets, navigation)
         run: node scripts/smoke-native-host.mjs "./T3 Plugin Launcher.exe"
 
+      - name: Test Markdown parsing and both preview hosts
+        run: npm run test:md
+
       - name: Smoke-test single-file installer (junction safety, retryable uninstall, registered Uninstall.exe)
         shell: pwsh
         run: |
@@ -69,7 +72,7 @@ jobs:
           $p1 = Start-Process -FilePath $setup -ArgumentList @("--silent", "--dir", $tmpDir) -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "Silent registered install failed with exit code $($p1.ExitCode)" }
 
-          foreach ($rel in @("T3 Plugin Launcher.exe", "Uninstall.exe", ".t3-plugin-launcher-manifest.json", "runtime/manager.js", "plugins/side-ask.js", "plugins/launch-overlay.js", "assets/icon.png")) {
+          foreach ($rel in @("T3 Plugin Launcher.exe", "Uninstall.exe", ".t3-plugin-launcher-manifest.json", "runtime/manager.js", "plugins/side-ask.js", "plugins/launch-overlay.js", "plugins/md-browser-preview.js", "preview/viewer.html", "assets/icon.png")) {
             if (-not (Test-Path (Join-Path $tmpDir $rel))) { throw "Missing installed file: $rel" }
           }
 
@@ -131,7 +134,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "T3 Plugin Launcher.exe", "LICENSE", "README.md", "package.json" $stage/
-          Copy-Item -Recurse runtime, plugins, host, assets, launcher, installer, web, scripts, demo $stage/
+          Copy-Item -Recurse runtime, plugins, host, preview, assets, launcher, installer, web, scripts, demo $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath dist/t3code-plugin-launcher-win-x64.zip -Force
 
           # Smoke-test the extracted portable archive

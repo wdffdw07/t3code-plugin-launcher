@@ -25,6 +25,11 @@
 3. **内置插件管理面板（`Alt + P`）**
    - 直接嵌在 T3 Code 左侧栏底部和右上角，随时开关单个插件，不用重启。
    - 自己写的插件放进 `plugins/` 目录，保存后自动生效。
+4. **Markdown 浏览器网页预览（`Alt + M`）**
+   - 在文件树、Diff 文件列表或标题栏、聊天中的 Markdown 文件链接上右键，选择「在浏览器中打开网页预览」。按住 `Shift` 右键可直接打开 T3 Code 原版菜单。
+   - 文件预览面板打开 Markdown 后，点击顶栏地球图标，或按 `Alt + M`，即可在系统默认浏览器中打开网页预览。
+   - 支持目录、亮暗主题、源文切换、打印或保存 PDF、YAML 元数据、GFM 表格与任务列表、GitHub Alerts、相对图片灯箱和相对 Markdown 跳转。保存后，处于前台的预览约一秒内刷新并保留滚动位置。
+   - 基础预览可离线使用。代码高亮、KaTeX 和 Mermaid 按需加载，可在 `preview/vendor/` 配置离线资源。纯 Web 模式可以从当前已渲染的文件预览打开静态副本。
 
 ---
 
@@ -63,16 +68,18 @@ npm start
 
 ## 自定义设置（可选）
 
-如果 T3 Code 装在非默认路径，或想换端口，可在安装目录下新建 `t3-plugin-launcher.config.json`：
+如需指定端口，可在安装目录下新建 `t3-plugin-launcher.config.json`：
 
 ```json
 {
-  "exePath": "D:\\Apps\\t3code\\T3 Code (Beta).exe",
-  "port": 9229
+  "port": 9229,
+  "previewPort": 0
 }
 ```
 
-也支持环境变量 `T3_CODE_EXE` 和 `T3_PLUGIN_PORT`。
+如果 T3 Code 装在非默认位置，可在同一文件中添加 `exePath`，或设置环境变量 `T3_CODE_EXE`。CDP 端口也可用 `T3_PLUGIN_PORT` 指定。Markdown 预览服务仅监听 `127.0.0.1`，默认由系统分配空闲端口。可用 `previewPort` 或优先级更高的 `T3_PREVIEW_PORT` 指定端口。
+
+离线增强资源分别放在 `preview/vendor/highlight/`（`highlight.min.js` 和 `styles/` 下的 GitHub 主题）、`preview/vendor/katex/`（KaTeX JS、CSS 和 `fonts/`）和 `preview/vendor/mermaid/`（`mermaid.min.js`）。预览会依次尝试本地资源、jsDelivr 和 unpkg，并对全部远程脚本与样式执行严格 SHA-384 完整性校验。
 
 ---
 
@@ -109,7 +116,10 @@ powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 
 # 同步打包 Web 扩展与油猴脚本 / 运行检查
 npm run build:web
+npm run build:launcher
 npm run check
+npm run test:md
+node scripts/smoke-native-host.mjs
 ```
 
 ## License

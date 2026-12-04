@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Markdown preview</title>
+  <script src="/__t3md/viewer.js"></script>
+  <link rel="icon" href="/__t3md/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/__t3md/viewer.css">
+  <script src="/__t3md/md-parser.js" defer></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="document">
+      <span class="document-icon" aria-hidden="true">M↓</span>
+      <div class="document-label">
+        <strong id="file-name">Markdown preview</strong>
+        <button id="copy-path" class="path" title="Copy file path" disabled></button>
+      </div>
+    </div>
+    <div class="actions" aria-label="Preview controls">
+      <button id="live" class="live" aria-pressed="true" title="Pause live reload"><span aria-hidden="true"></span><span id="live-label">Live</span></button>
+      <button id="toc-toggle" aria-expanded="false" aria-controls="toc-sidebar" title="Toggle contents">Contents</button>
+      <button id="width" aria-pressed="false" title="Toggle reading width">Wide</button>
+      <button id="theme" title="Switch color theme">Theme</button>
+      <button id="mode" aria-pressed="false" title="Switch source and preview">Source</button>
+      <button id="copy-markdown" title="Copy Markdown" disabled>Copy Markdown</button>
+      <button id="print" title="Print or save as PDF">Print / PDF</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside id="toc-sidebar" class="sidebar" hidden>
+      <nav aria-label="On this page">
+        <p>On this page</p>
+        <div id="toc-links"></div>
+      </nav>
+    </aside>
+    <main>
+      <p id="status" class="status" role="status">Loading Markdown…</p>
+      <dl id="frontmatter" class="frontmatter" hidden></dl>
+      <article id="md-content" class="md-body"></article>
+      <pre id="md-source" class="source" tabindex="0" hidden></pre>
+    </main>
+  </div>
+  <dialog id="lightbox" class="lightbox" aria-label="Image preview">
+    <div class="lightbox-actions">
+      <button id="zoom-out" aria-label="Zoom out">−</button>
+      <button id="zoom-in" aria-label="Zoom in">+</button>
+      <button id="close-lightbox" autofocus>Close</button>
+    </div>
+    <div id="lightbox-content" class="lightbox-content"></div>
+  </dialog>
+  <div id="notice" class="notice" role="status" hidden></div>
+</body>
+</html>

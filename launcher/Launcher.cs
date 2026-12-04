@@ -6,7 +6,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -528,6 +530,14 @@ internal static class TargetEligibility
         return false;
     }
 
+    public static bool IsTrustedPreviewBridgeUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        Uri u;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+        return IsT3CustomScheme(u.Scheme) && string.Equals(u.Authority, "app", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsEligibleT3Target(string title, string url)
     {
         if (!IsEligiblePageUrl(url)) return false;
@@ -599,17 +609,17 @@ internal static class TargetEligibility
         sb.AppendLine("  const __pinnedOrigin = " + ser.Serialize(pinnedOriginKey) + ";");
         if (pinnedOriginKey.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("  if (String(location.protocol || '').toLowerCase() !== 'file:' || !String(location.href || '').toLowerCase().startsWith(__pinnedOrigin)) return;");
+            sb.AppendLine("  if (window.location.protocol !== 'file:' || !window.location.href.toLowerCase().startsWith(__pinnedOrigin)) return;");
         }
         else if (pinnedOriginKey.StartsWith("t3code://", StringComparison.OrdinalIgnoreCase) ||
                  pinnedOriginKey.StartsWith("t3code-dev://", StringComparison.OrdinalIgnoreCase) ||
                  pinnedOriginKey.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("  if ((String(location.protocol || '').toLowerCase() + '//' + String(location.host || '').toLowerCase()) !== __pinnedOrigin) return;");
+            sb.AppendLine("  if (window.location.protocol + '//' + window.location.host !== __pinnedOrigin) return;");
         }
         else
         {
-            sb.AppendLine("  if (String(location.origin || '').toLowerCase() !== __pinnedOrigin) return;");
+            sb.AppendLine("  if (window.location.origin !== __pinnedOrigin) return;");
         }
         sb.AppendLine(rawBundle);
         sb.AppendLine("})();");
@@ -686,6 +696,15 @@ internal static class TargetEligibility
 /// </summary>
 internal sealed class NativeTargetSession : IDisposable
 {
+    private sealed class ExecutionContext
+    {
+        public int Id;
+        public string FrameId;
+        public string Origin;
+        public bool IsDefault;
+        public string UniqueId;
+    }
+
     private readonly CdpTargetInfo _target;
     private readonly Action<string> _onClosed;
     private readonly Action<string, string, string> _onMainFrameNavigated;
@@ -695,12 +714,25 @@ internal sealed class NativeTargetSession : IDisposable
     private readonly object _pendingLock = new object();
     private readonly Dictionary<int, TaskCompletionSource<Dictionary<string, object>>> _pending =
         new Dictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
+    private readonly object _contextsLock = new object();
+    private readonly Dictionary<int, ExecutionContext> _contexts = new Dictionary<int, ExecutionContext>();
     private int _nextId;
     private string _newDocScriptId;
-    private string _pinnedOriginKey;
+    private volatile string _pinnedOriginKey;
+    private string _mainFrameId;
+    private int _contextRevision;
+    private int _appliedContextRevision;
+    private bool _bridgeDelivered;
+    private string _lastTargetUrl = "";
     private int _closed;
 
     public bool IsClosed { get { return Volatile.Read(ref _closed) != 0 || _ws.State != WebSocketState.Open; } }
+
+    public bool NeedsReapply(string targetUrl, bool hasBridge)
+    {
+        return Volatile.Read(ref _contextRevision) != Volatile.Read(ref _appliedContextRevision) ||
+            (hasBridge && !_bridgeDelivered && _lastTargetUrl != targetUrl && TargetEligibility.IsTrustedPreviewBridgeUrl(targetUrl));
+    }
 
     public NativeTargetSession(
         CdpTargetInfo target,
@@ -720,9 +752,10 @@ internal sealed class NativeTargetSession : IDisposable
             await _ws.ConnectAsync(new Uri(_target.WsUrl), openCts.Token);
         }
 
-        // Start background receive loop to resolve CDP command replies and watch Page.frameNavigated.
+        // Start receiving CDP replies and lifecycle events before enabling the domains.
         var unused = Task.Run((Func<Task>)ReceiveLoopAsync);
         await SendAsync("Page.enable", new Dictionary<string, object>());
+        await SendAsync("Runtime.enable", new Dictionary<string, object>());
     }
 
     private async Task ReceiveLoopAsync()
@@ -784,23 +817,9 @@ internal sealed class NativeTargetSession : IDisposable
                                 }
                             }
                         }
-                        else if (msg.ContainsKey("method") &&
-                                 string.Equals(Convert.ToString(msg["method"]), "Page.frameNavigated", StringComparison.Ordinal))
+                        else
                         {
-                            var p = msg.ContainsKey("params") ? msg["params"] as Dictionary<string, object> : null;
-                            var frame = p != null && p.ContainsKey("frame") ? p["frame"] as Dictionary<string, object> : null;
-                            if (frame != null)
-                            {
-                                bool isSubframe = frame.ContainsKey("parentId") && frame["parentId"] != null &&
-                                                  !string.IsNullOrEmpty(Convert.ToString(frame["parentId"]));
-                                if (!isSubframe && _onMainFrameNavigated != null)
-                                {
-                                    var frameUrl = frame.ContainsKey("url") && frame["url"] != null
-                                        ? Convert.ToString(frame["url"])
-                                        : "";
-                                    _onMainFrameNavigated(_target.Id, frameUrl, _pinnedOriginKey ?? "");
-                                }
-                            }
+                            HandleEvent(GetField(msg, "method") as string, GetField(msg, "params") as Dictionary<string, object>);
                         }
                     }
                     catch
@@ -817,6 +836,66 @@ internal sealed class NativeTargetSession : IDisposable
         finally
         {
             CloseInternal();
+        }
+    }
+
+    private static object GetField(Dictionary<string, object> data, string name)
+    {
+        object value;
+        return data != null && data.TryGetValue(name, out value) ? value : null;
+    }
+
+    private void HandleEvent(string method, Dictionary<string, object> parameters)
+    {
+        if (method == "Page.frameNavigated")
+        {
+            var frame = GetField(parameters, "frame") as Dictionary<string, object>;
+            if (frame == null || !string.IsNullOrEmpty(GetField(frame, "parentId") as string)) return;
+            lock (_contextsLock)
+            {
+                _mainFrameId = GetField(frame, "id") as string;
+                Interlocked.Increment(ref _contextRevision);
+            }
+            if (_onMainFrameNavigated != null)
+                _onMainFrameNavigated(_target.Id, GetField(frame, "url") as string, _pinnedOriginKey ?? "");
+            return;
+        }
+
+        lock (_contextsLock)
+        {
+            switch (method)
+            {
+                case "Runtime.executionContextCreated":
+                    var data = GetField(parameters, "context") as Dictionary<string, object>;
+                    var aux = GetField(data, "auxData") as Dictionary<string, object>;
+                    var id = GetField(data, "id");
+                    var isDefault = GetField(aux, "isDefault");
+                    if (!(id is int) || !object.Equals(isDefault, true)) break;
+                    var context = new ExecutionContext
+                    {
+                        Id = (int)id,
+                        FrameId = GetField(aux, "frameId") as string,
+                        Origin = GetField(data, "origin") as string,
+                        IsDefault = (bool)isDefault,
+                        UniqueId = GetField(data, "uniqueId") as string
+                    };
+                    _contexts[context.Id] = context;
+                    if (context.FrameId == _mainFrameId) Interlocked.Increment(ref _contextRevision);
+                    break;
+                case "Runtime.executionContextDestroyed":
+                    var destroyedId = GetField(parameters, "executionContextId");
+                    ExecutionContext destroyed;
+                    if (destroyedId is int && _contexts.TryGetValue((int)destroyedId, out destroyed))
+                    {
+                        _contexts.Remove(destroyed.Id);
+                        if (destroyed.FrameId == _mainFrameId) Interlocked.Increment(ref _contextRevision);
+                    }
+                    break;
+                case "Runtime.executionContextsCleared":
+                    _contexts.Clear();
+                    Interlocked.Increment(ref _contextRevision);
+                    break;
+            }
         }
     }
 
@@ -887,50 +966,35 @@ internal sealed class NativeTargetSession : IDisposable
         catch { }
     }
 
-    public async Task<bool> ApplyBundleAsync(string source, string fallbackTitle)
+    public async Task<bool> ApplyBundleAsync(string source, CdpTargetInfo target, string hostBridgeSnippet)
     {
-        var probe = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
-        {
-            { "expression", "JSON.stringify({ url: location.href || '', title: document.title || '' })" },
-            { "returnByValue", true }
-        });
-
-        string liveUrl = "";
-        string liveTitle = "";
-        if (probe.ContainsKey("result"))
-        {
-            var r = probe["result"] as Dictionary<string, object>;
-            if (r != null && r.ContainsKey("value") && r["value"] != null)
-            {
-                var raw = Convert.ToString(r["value"]);
-                try
-                {
-                    var ser = new JavaScriptSerializer();
-                    var parsed = ser.DeserializeObject(raw) as Dictionary<string, object>;
-                    if (parsed != null)
-                    {
-                        if (parsed.ContainsKey("url") && parsed["url"] != null) liveUrl = Convert.ToString(parsed["url"]);
-                        if (parsed.ContainsKey("title") && parsed["title"] != null) liveTitle = Convert.ToString(parsed["title"]);
-                    }
-                }
-                catch { }
-            }
-        }
-
-        var effectiveTitle = !string.IsNullOrEmpty(liveTitle) ? liveTitle : (fallbackTitle ?? "");
+        // Keep context events during this apply visible to the next sync.
+        Volatile.Write(ref _appliedContextRevision, Volatile.Read(ref _contextRevision));
+        var targetUrl = target.Url ?? "";
+        _lastTargetUrl = targetUrl;
+        var result = await SendAsync("Page.getFrameTree", new Dictionary<string, object>());
+        var frameTree = GetField(result, "frameTree") as Dictionary<string, object>;
+        var mainFrame = GetField(frameTree, "frame") as Dictionary<string, object>;
+        var frameId = GetField(mainFrame, "id") as string;
+        var liveUrl = GetField(mainFrame, "url") as string;
+        var securityOrigin = GetField(mainFrame, "securityOrigin") as string;
         var pinnedOrigin = TargetEligibility.ComputePinnedOriginKey(liveUrl);
-        if (string.IsNullOrEmpty(pinnedOrigin) || !TargetEligibility.IsEligibleT3Target(effectiveTitle, liveUrl))
+        if (string.IsNullOrEmpty(frameId) || string.IsNullOrEmpty(pinnedOrigin) ||
+            !TargetEligibility.IsEligibleT3Target(target.Title, liveUrl))
         {
+            _bridgeDelivered = false;
             _pinnedOriginKey = null;
             await ClearRegisteredScriptAsync();
             return false;
         }
 
+        lock (_contextsLock) { _mainFrameId = frameId; }
         _pinnedOriginKey = pinnedOrigin;
         var guardedSource = TargetEligibility.WrapBundleWithPinnedOriginGuard(source, pinnedOrigin);
 
         await ClearRegisteredScriptAsync();
 
+        // Future documents receive the bundle only. The bridge requires a verified live context.
         var added = await SendAsync("Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
         {
             { "source", guardedSource }
@@ -940,16 +1004,46 @@ internal sealed class NativeTargetSession : IDisposable
             _newDocScriptId = Convert.ToString(added["identifier"]);
         }
 
-        var evalRes = await SendAsync("Runtime.evaluate", new Dictionary<string, object>
+        ExecutionContext context = null;
+        lock (_contextsLock)
         {
-            { "expression", guardedSource },
+            foreach (var candidate in _contexts.Values)
+            {
+                if (!candidate.IsDefault || candidate.FrameId != frameId) continue;
+                if (context != null)
+                {
+                    context = null;
+                    break;
+                }
+                context = candidate;
+            }
+        }
+        bool hasUniqueContextId = context != null && !string.IsNullOrEmpty(context.UniqueId);
+        bool canSendBridge = !string.IsNullOrEmpty(hostBridgeSnippet) && hasUniqueContextId && context.Origin == pinnedOrigin &&
+            TargetEligibility.IsTrustedPreviewBridgeUrl(liveUrl) && TargetEligibility.IsTrustedPreviewBridgeUrl(targetUrl) &&
+            TargetEligibility.ComputePinnedOriginKey(targetUrl) == pinnedOrigin &&
+            (string.IsNullOrEmpty(securityOrigin) || securityOrigin == pinnedOrigin);
+        var expression = canSendBridge
+            ? TargetEligibility.WrapBundleWithPinnedOriginGuard(hostBridgeSnippet + "\n" + source, pinnedOrigin)
+            : guardedSource;
+        var evaluateParams = new Dictionary<string, object>
+        {
+            { "expression", expression },
             { "awaitPromise", false },
             { "returnByValue", true }
-        });
+        };
+        // Chromium's unique ID cannot be recycled across processes during navigation.
+        if (context != null)
+        {
+            if (hasUniqueContextId) evaluateParams.Add("uniqueContextId", context.UniqueId);
+            else evaluateParams.Add("contextId", context.Id);
+        }
+        var evalRes = await SendAsync("Runtime.evaluate", evaluateParams);
         if (evalRes.ContainsKey("exceptionDetails") && evalRes["exceptionDetails"] != null)
         {
             throw new Exception("Bundle runtime evaluation error");
         }
+        _bridgeDelivered = canSendBridge;
         return true;
     }
 
@@ -975,16 +1069,701 @@ internal sealed class NativeTargetSession : IDisposable
     }
 }
 
-/// <summary>
-/// Built-in zero-dependency Windows CDP Plugin Host & Hot-Reload Watcher.
-/// Runs inside `T3 Plugin Launcher.exe --host --port <port>` with a per-port single-instance mutex.
-/// </summary>
+internal sealed class NativePreviewServer : IDisposable
+{
+    private const int MaxHeaders = 16 * 1024;
+    private const int MaxBody = 64 * 1024;
+    private const int MaxDocument = 10 * 1024 * 1024;
+    private const string SvgCsp = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    private const string ViewerCsp =
+        "default-src 'none'; script-src 'self' https://cdn.jsdelivr.net https://unpkg.com; " +
+        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com; " +
+        "font-src 'self' https://cdn.jsdelivr.net https://unpkg.com; img-src 'self' https: http: data: blob:; " +
+        "media-src 'self' https: http:; connect-src 'self' https://cdn.jsdelivr.net https://unpkg.com; " +
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+    private static readonly Regex Markdown = new Regex(@"\.(md|markdown|mdx|mdown|mkd|mkdn)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex LocalOrigin = new Regex(@"\Ahttps?://(?:localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?\z");
+    private static readonly Regex ViewRoute = new Regex(@"\A/view/([a-f0-9]{24})(/?)\z");
+    private static readonly Regex DocRoute = new Regex(@"\A/api/doc/([a-f0-9]{24})/(meta|content|asset|follow-link)\z");
+    private static readonly Regex DrivePath = new Regex(@"\A[A-Za-z]:[\\/]");
+    private static readonly Regex DeviceName = new Regex(@"\A(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly HashSet<string> ViewerFiles = new HashSet<string> { "viewer.html", "viewer.css", "viewer.js", "md-parser.js", "favicon.svg" };
+    private static readonly Dictionary<string, string> MediaTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+        { ".png", "image/png" }, { ".jpg", "image/jpeg" }, { ".jpeg", "image/jpeg" },
+        { ".gif", "image/gif" }, { ".webp", "image/webp" }, { ".svg", "image/svg+xml" },
+        { ".ico", "image/x-icon" }, { ".bmp", "image/bmp" }, { ".avif", "image/avif" },
+        { ".mp4", "video/mp4" }, { ".webm", "video/webm" }, { ".mp3", "audio/mpeg" },
+        { ".wav", "audio/wav" }, { ".ogg", "audio/ogg" }, { ".pdf", "application/pdf" }
+    };
+    private static readonly Dictionary<string, string> StaticTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+        { ".html", "text/html; charset=utf-8" }, { ".css", "text/css; charset=utf-8" },
+        { ".js", "text/javascript; charset=utf-8" }, { ".mjs", "text/javascript; charset=utf-8" },
+        { ".woff2", "font/woff2" }, { ".woff", "font/woff" }, { ".ttf", "font/ttf" }, { ".svg", "image/svg+xml" }
+    };
+
+    private sealed class PreviewError : Exception
+    {
+        public readonly int Status;
+        public PreviewError(int status, string message) : base(message) { Status = status; }
+    }
+
+    private sealed class Document
+    {
+        public string Id;
+        public string FilePath;
+        public string Root;
+        public string Key;
+        public LinkedListNode<Document> Link;
+    }
+
+    private sealed class Request
+    {
+        public string Method;
+        public string Resource;
+        public string Query;
+        public byte[] Body;
+        public Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public string Header(string name)
+        {
+            string value;
+            return Headers.TryGetValue(name, out value) ? value : null;
+        }
+
+        public Dictionary<string, object> Json()
+        {
+            if (Body.Length == 0) throw new PreviewError(400, "Content-Length required");
+            try
+            {
+                var input = new UTF8Encoding(false, true).GetString(Body);
+                if (input.StartsWith("\uFEFF", StringComparison.Ordinal)) input = input.Substring(1);
+                var result = Serializer().DeserializeObject(input) as Dictionary<string, object>;
+                if (result == null) throw new FormatException();
+                return result;
+            }
+            catch (Exception ex)
+            {
+                if (!(ex is ArgumentException) && !(ex is InvalidOperationException) && !(ex is FormatException)) throw;
+                throw new PreviewError(400, "Invalid JSON body");
+            }
+        }
+    }
+
+    private sealed class Response
+    {
+        private readonly NetworkStream _stream;
+        public bool Started;
+        public readonly Dictionary<string, string> Headers = new Dictionary<string, string> {
+            { "Connection", "close" }, { "X-Content-Type-Options", "nosniff" },
+            { "Referrer-Policy", "no-referrer" }, { "Cross-Origin-Resource-Policy", "same-origin" },
+            { "Cache-Control", "no-store" }
+        };
+
+        public Response(NetworkStream stream) { _stream = stream; }
+
+        public void Start(int status, long length, string type)
+        {
+            var line = new StringBuilder("HTTP/1.1 " + status + " " + Reason(status) + "\r\n");
+            if (status != 204) line.Append("Content-Length: ").Append(length).Append("\r\n");
+            if (type != null) line.Append("Content-Type: ").Append(type).Append("\r\n");
+            foreach (var header in Headers) line.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
+            line.Append("\r\n");
+            byte[] data = Encoding.ASCII.GetBytes(line.ToString());
+            Started = true;
+            _stream.Write(data, 0, data.Length);
+        }
+
+        public void Json(int status, object data)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(Serializer().Serialize(data));
+            Start(status, bytes.Length, "application/json; charset=utf-8");
+            _stream.Write(bytes, 0, bytes.Length);
+        }
+
+        public void File(FileStream file, string type, string csp)
+        {
+            if (csp != null) Headers["Content-Security-Policy"] = csp;
+            long remaining = file.Length;
+            Start(200, remaining, type);
+            var buffer = new byte[65536];
+            while (remaining > 0)
+            {
+                int read = file.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                if (read == 0) break;
+                _stream.Write(buffer, 0, read);
+                remaining -= read;
+            }
+        }
+    }
+
+    private readonly string _staticRoot;
+    private readonly TcpListener _listener;
+    private readonly object _gate = new object();
+    private readonly Dictionary<string, Document> _documents = new Dictionary<string, Document>(StringComparer.Ordinal);
+    private readonly Dictionary<string, Document> _keys = new Dictionary<string, Document>(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<Document> _recent = new LinkedList<Document>();
+    private readonly HashSet<TcpClient> _clients = new HashSet<TcpClient>();
+    private bool _disposed;
+
+    public readonly string Token;
+    public readonly string BaseUrl;
+
+    public NativePreviewServer(string rootDir, int requestedPort)
+    {
+        _staticRoot = Path.Combine(rootDir, "preview");
+        Token = Hex(32);
+        _listener = new TcpListener(IPAddress.Loopback, requestedPort);
+        _listener.ExclusiveAddressUse = true;
+        _listener.Start();
+        BaseUrl = "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port;
+        Task.Run((Func<Task>)AcceptAsync);
+    }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                var client = await _listener.AcceptTcpClientAsync();
+                lock (_gate)
+                {
+                    if (_disposed || _clients.Count >= 64)
+                    {
+                        client.Close();
+                        continue;
+                    }
+                    _clients.Add(client);
+                }
+                var requestTask = Task.Run(() => Handle(client));
+            }
+        }
+        catch (ObjectDisposedException) { }
+        catch (SocketException) { }
+    }
+
+    private void Handle(TcpClient client)
+    {
+        try
+        {
+            using (client)
+            {
+                client.SendTimeout = 10000;
+                var stream = client.GetStream();
+                var res = new Response(stream);
+                try
+                {
+                    var req = ReadRequest(stream);
+                    if (req != null) Route(req, res);
+                }
+                catch (PreviewError error)
+                {
+                    if (!res.Started) res.Json(error.Status, new { ok = false, error = error.Message });
+                }
+                catch (IOException) { }
+                catch (Exception)
+                {
+                    if (!res.Started) res.Json(500, new { ok = false, error = "Preview request failed" });
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+        finally { lock (_gate) _clients.Remove(client); }
+    }
+
+    private static int ReadBefore(NetworkStream stream, byte[] data, int start, int count, Stopwatch clock)
+    {
+        long remaining = 10000 - clock.ElapsedMilliseconds;
+        if (remaining <= 0) throw new PreviewError(408, "Request timed out");
+        stream.ReadTimeout = (int)remaining;
+        try { return stream.Read(data, start, count); }
+        catch (IOException ex)
+        {
+            var socket = ex.InnerException as SocketException;
+            if (socket != null && socket.SocketErrorCode == SocketError.TimedOut)
+                throw new PreviewError(408, "Request timed out");
+            throw;
+        }
+    }
+
+    private static Request ReadRequest(NetworkStream stream)
+    {
+        var bytes = new byte[MaxHeaders + 4096];
+        var clock = Stopwatch.StartNew();
+        int size = 0, bodyOffset = 0;
+        while (bodyOffset == 0)
+        {
+            int read = ReadBefore(stream, bytes, size, Math.Min(4096, bytes.Length - size), clock);
+            if (read == 0) return null;
+            int previousSize = size;
+            size += read;
+            for (int i = Math.Max(0, previousSize - 3); i <= size - 4; i++)
+            {
+                if (bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10)
+                {
+                    bodyOffset = i + 4;
+                    break;
+                }
+            }
+            if ((bodyOffset == 0 ? size : bodyOffset) > MaxHeaders)
+                throw new PreviewError(431, "Request headers too large");
+        }
+        var lines = Encoding.ASCII.GetString(bytes, 0, bodyOffset - 4).Split(new[] { "\r\n" }, StringSplitOptions.None);
+        var first = lines[0].Split(' ');
+        if (first.Length != 3 || (first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0") ||
+            !Regex.IsMatch(first[0], @"\A[A-Z]+\z") || !first[1].StartsWith("/", StringComparison.Ordinal) ||
+            first[1].StartsWith("//", StringComparison.Ordinal) || first[1].IndexOfAny(new[] { '\\', '#', '\t', '\0', '\r', '\n' }) >= 0)
+            throw new PreviewError(400, "Invalid request target");
+        var req = new Request { Method = first[0] };
+        int query = first[1].IndexOf('?');
+        req.Resource = query < 0 ? first[1] : first[1].Substring(0, query);
+        req.Query = query < 0 ? "" : first[1].Substring(query);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon < 1) throw new PreviewError(400, "Invalid request header");
+            string name = lines[i].Substring(0, colon);
+            string value = lines[i].Substring(colon + 1).Trim(' ', '\t');
+            if (!Regex.IsMatch(name, @"\A[!#$%&'*+.^_\x60|~0-9A-Za-z-]+\z") ||
+                Regex.IsMatch(value, @"[\x00-\x08\x0A-\x1F\x7F]"))
+                throw new PreviewError(400, "Invalid request header");
+            if (req.Headers.ContainsKey(name))
+            {
+                if (!string.Equals(name, "Access-Control-Request-Headers", StringComparison.OrdinalIgnoreCase))
+                    throw new PreviewError(400, "Invalid request header");
+                req.Headers[name] = req.Headers[name] + ", " + value;
+            }
+            else
+            {
+                req.Headers.Add(name, value);
+            }
+        }
+        if (req.Header("Expect") != null) throw new PreviewError(417, "Expect is not supported");
+        if (req.Header("Transfer-Encoding") != null) throw new PreviewError(400, "Content-Length required");
+        string declared = req.Header("Content-Length");
+        int length = 0;
+        if (declared != null)
+        {
+            if (!Regex.IsMatch(declared, @"\A[0-9]+\z")) throw new PreviewError(400, "Invalid Content-Length");
+            if (!int.TryParse(declared, out length) || length > MaxBody) throw new PreviewError(413, "Request body too large");
+        }
+        req.Body = new byte[length];
+        int copied = Math.Min(size - bodyOffset, length);
+        Buffer.BlockCopy(bytes, bodyOffset, req.Body, 0, copied);
+        while (copied < length)
+        {
+            int read = ReadBefore(stream, req.Body, copied, length - copied, clock);
+            if (read == 0) throw new PreviewError(400, "Incomplete request body");
+            copied += read;
+        }
+        return req;
+    }
+
+    private void Route(Request req, Response res)
+    {
+        if (req.Header("Host") != BaseUrl.Substring("http://".Length)) throw new PreviewError(403, "Invalid Host header");
+        if (req.Method == "GET" && req.Resource == "/health")
+        {
+            res.Json(200, new { ok = true, version = 1 });
+            return;
+        }
+        if (req.Resource == "/api/md/open" && (req.Method == "POST" || req.Method == "OPTIONS"))
+        {
+            string origin = req.Header("Origin");
+            res.Headers["Vary"] = "Origin";
+            bool originStripped = origin == null;
+            if (!originStripped && !EligibleOrigin(origin)) throw new PreviewError(403, "Origin is not allowed");
+            if (req.Method == "OPTIONS")
+            {
+                if (originStripped && !ValidStrippedPreflight(req)) throw new PreviewError(403, "Origin is not allowed");
+                res.Headers["Access-Control-Allow-Origin"] = originStripped ? "*" : origin;
+                res.Headers["Access-Control-Allow-Private-Network"] = "true";
+                res.Headers["Access-Control-Allow-Methods"] = "POST, OPTIONS";
+                res.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-T3PM-Token";
+                res.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+                res.Start(204, 0, null);
+                return;
+            }
+            if (!ValidToken(req.Header("X-T3PM-Token"))) throw new PreviewError(403, "Invalid preview token");
+            res.Headers["Access-Control-Allow-Origin"] = originStripped ? "*" : origin;
+            res.Headers["Access-Control-Allow-Private-Network"] = "true";
+            res.Headers["Access-Control-Allow-Methods"] = "POST, OPTIONS";
+            res.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-T3PM-Token";
+            res.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
+            var body = req.Json();
+            object workspaceRoot;
+            body.TryGetValue("workspaceRoot", out workspaceRoot);
+            if (workspaceRoot != null && !(workspaceRoot is string)) throw new PreviewError(400, "Invalid workspace root");
+            SendRegistered(res, RegisterFile(Field(body, "filePath"), workspaceRoot as string), Field(body, "theme"));
+            return;
+        }
+        if (req.Method == "GET" && req.Resource.StartsWith("/__t3md/", StringComparison.Ordinal))
+        {
+            string relative = req.Resource.Substring("/__t3md/".Length);
+            if (!Regex.IsMatch(relative, @"\A[A-Za-z0-9_@./-]+\z") || !ValidPath(relative))
+                throw new PreviewError(404, "Preview asset not found");
+            string ext = Path.GetExtension(relative);
+            string type;
+            bool vendor = relative.StartsWith("vendor/", StringComparison.Ordinal) &&
+                Array.TrueForAll(relative.Split('/'), part => part.Length > 0 && part != "." && part != "..") &&
+                !string.Equals(ext, ".html", StringComparison.OrdinalIgnoreCase);
+            if (!StaticTypes.TryGetValue(ext, out type) || (!ViewerFiles.Contains(relative) && !vendor))
+                throw new PreviewError(404, "Preview asset not found");
+            string csp = ext.Equals(".svg", StringComparison.OrdinalIgnoreCase) ? SvgCsp : relative == "viewer.html" ? ViewerCsp : null;
+            ServeFile(res, Path.Combine(_staticRoot, relative), _staticRoot, type, csp);
+            return;
+        }
+        var view = ViewRoute.Match(req.Resource);
+        var api = DocRoute.Match(req.Resource);
+        Document doc;
+        lock (_gate) _documents.TryGetValue((view.Success ? view : api).Groups[1].Value, out doc);
+        if (doc == null) throw new PreviewError(404, "Preview not found");
+        if (view.Success && req.Method == "GET")
+        {
+            Touch(doc);
+            if (view.Groups[2].Length == 0)
+            {
+                res.Headers["Location"] = req.Resource + "/" + req.Query;
+                res.Start(302, 0, null);
+            }
+            else ServeFile(res, Path.Combine(_staticRoot, "viewer.html"), _staticRoot, StaticTypes[".html"], ViewerCsp);
+            return;
+        }
+        string action = api.Groups[2].Value;
+        if (req.Method == "GET" && action == "meta")
+        {
+            try
+            {
+                var info = InspectFile(doc.FilePath, doc.Root, 404);
+                Touch(doc);
+                res.Json(200, Metadata(doc, info.LastWriteTimeUtc, info.Length));
+            }
+            catch (PreviewError ex)
+            {
+                if (ex.Status != 404) throw;
+                res.Json(200, new { ok = true, exists = false, etag = (string)null });
+            }
+            return;
+        }
+        if (req.Method == "GET" && action == "content")
+        {
+            using (var file = OpenChecked(doc.FilePath, doc.Root))
+            {
+                long length = file.Length;
+                long written;
+                if (!GetFileTime(file.SafeFileHandle, IntPtr.Zero, IntPtr.Zero, out written))
+                    throw new PreviewError(403, "File is unavailable");
+                DateTime modified = DateTime.FromFileTimeUtc(written);
+                CheckSize(length);
+                var bytes = new byte[length + 1];
+                int offset = 0;
+                while (offset < bytes.Length)
+                {
+                    int read = file.Read(bytes, offset, bytes.Length - offset);
+                    if (read == 0) break;
+                    offset += read;
+                }
+                CheckSize(offset);
+                string source = Encoding.UTF8.GetString(bytes, 0, offset);
+                var data = Metadata(doc, modified, length);
+                data["content"] = source.StartsWith("\uFEFF", StringComparison.Ordinal) ? source.Substring(1) : source;
+                Touch(doc);
+                res.Json(200, data);
+            }
+            return;
+        }
+        if (req.Method == "GET" && action == "asset")
+        {
+            string value = QueryField(req.Query, "p");
+            if (!RelativePath(value)) throw new PreviewError(403, "Invalid relative path");
+            string ext = Path.GetExtension(value);
+            string type;
+            if (!MediaTypes.TryGetValue(ext, out type)) throw new PreviewError(403, "Asset type is not allowed");
+            string candidate = FullPath(Path.Combine(Path.GetDirectoryName(doc.FilePath), value));
+            Touch(doc);
+            ServeFile(res, candidate, doc.Root, type, ext.Equals(".svg", StringComparison.OrdinalIgnoreCase) ? SvgCsp : null);
+            return;
+        }
+        if (req.Method == "POST" && action == "follow-link")
+        {
+            string origin = req.Header("Origin");
+            if (origin != null && origin != BaseUrl) throw new PreviewError(403, "Origin is not allowed");
+            var body = req.Json();
+            string value = Field(body, "path");
+            if (!RelativePath(value) || !Markdown.IsMatch(value)) throw new PreviewError(403, "Invalid Markdown link");
+            Touch(doc);
+            SendRegistered(res, RegisterFile(FullPath(Path.Combine(Path.GetDirectoryName(doc.FilePath), value)), doc.Root), Field(body, "theme"));
+            return;
+        }
+        throw new PreviewError(404, "Preview route not found");
+    }
+
+    private string RegisterFile(string filePath, string workspaceRoot)
+    {
+        if (!AbsolutePath(filePath) || !Markdown.IsMatch(filePath) || (!string.IsNullOrEmpty(workspaceRoot) && !AbsolutePath(workspaceRoot)))
+            throw new PreviewError(400, "Expected an absolute Markdown file path and optional workspace root");
+        string candidate = FullPath(filePath);
+        string root = string.IsNullOrEmpty(workspaceRoot) ? Path.GetDirectoryName(candidate) : FullPath(workspaceRoot);
+        if (!Within(root, candidate)) throw new PreviewError(403, "Path is outside the preview root");
+        if ((InspectPath(root, 400) & FileAttributes.Directory) == 0) throw new PreviewError(400, "Invalid workspace root");
+        CheckSize(InspectFile(candidate, root, 400).Length);
+        string key = root + "\0" + candidate;
+        lock (_gate)
+        {
+            Document doc;
+            if (!_keys.TryGetValue(key, out doc))
+            {
+                doc = new Document { Id = Hex(12), FilePath = candidate, Root = root, Key = key };
+                _keys.Add(key, doc);
+                _documents.Add(doc.Id, doc);
+            }
+            Touch(doc);
+            if (_recent.Count > 256)
+            {
+                var oldest = _recent.First.Value;
+                _recent.RemoveFirst();
+                oldest.Link = null;
+                _documents.Remove(oldest.Id);
+                _keys.Remove(oldest.Key);
+            }
+            return doc.Id;
+        }
+    }
+
+    private void Touch(Document doc)
+    {
+        lock (_gate)
+        {
+            if (!_documents.ContainsKey(doc.Id)) return;
+            if (doc.Link != null) _recent.Remove(doc.Link);
+            doc.Link = _recent.AddLast(doc);
+        }
+    }
+
+    private void SendRegistered(Response res, string id, string theme)
+    {
+        string query = theme == "dark" || theme == "light" ? "?theme=" + theme : "";
+        res.Json(200, new { ok = true, docId = id, url = BaseUrl + "/view/" + id + "/" + query });
+    }
+
+    private static Dictionary<string, object> Metadata(Document doc, DateTime modified, long size)
+    {
+        long milliseconds = (modified.Ticks - 621355968000000000L) / TimeSpan.TicksPerMillisecond;
+        return new Dictionary<string, object> {
+            { "ok", true }, { "exists", true }, { "filePath", doc.FilePath }, { "fileName", Path.GetFileName(doc.FilePath) },
+            { "size", size }, { "etag", milliseconds + "-" + size }
+        };
+    }
+
+    private static string QueryField(string query, string key)
+    {
+        foreach (string pair in query.TrimStart('?').Split('&'))
+        {
+            int split = pair.IndexOf('=');
+            if (split >= 0 && WebUtility.UrlDecode(pair.Substring(0, split)) == key)
+                return WebUtility.UrlDecode(pair.Substring(split + 1));
+        }
+        return null;
+    }
+
+    private static string Field(Dictionary<string, object> value, string key)
+    {
+        object field;
+        return value.TryGetValue(key, out field) ? field as string : null;
+    }
+
+    private static bool ValidStrippedPreflight(Request req)
+    {
+        if (!string.Equals(req.Header("Access-Control-Request-Method"), "POST", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string requested = req.Header("Access-Control-Request-Headers");
+        if (string.IsNullOrEmpty(requested)) return false;
+        foreach (string item in requested.Split(','))
+        {
+            if (string.Equals(item.Trim(), "x-t3pm-token", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool EligibleOrigin(string origin)
+    {
+        if (origin == "t3code://app" || origin == "t3code-dev://app") return true;
+        var match = LocalOrigin.Match(origin ?? "");
+        int port;
+        return match.Success && (!match.Groups[1].Success || int.TryParse(match.Groups[1].Value, out port) && port > 0 && port <= 65535);
+    }
+
+    private bool ValidToken(string supplied)
+    {
+        if (supplied == null || supplied.Length != Token.Length) return false;
+        int difference = 0;
+        for (int i = 0; i < Token.Length; i++) difference |= Token[i] ^ supplied[i];
+        return difference == 0;
+    }
+
+    private static string Hex(int length)
+    {
+        byte[] bytes = new byte[length];
+        using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+        return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+    }
+
+    private static JavaScriptSerializer Serializer()
+    {
+        return new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+    }
+
+    private static string Reason(int status)
+    {
+        switch (status)
+        {
+            case 200: return "OK";
+            case 204: return "No Content";
+            case 302: return "Found";
+            case 400: return "Bad Request";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 408: return "Request Timeout";
+            case 413: return "Payload Too Large";
+            case 417: return "Expectation Failed";
+            case 431: return "Request Header Fields Too Large";
+            default: return "Internal Server Error";
+        }
+    }
+
+    private static bool ValidPath(string value)
+    {
+        if (string.IsNullOrEmpty(value) || Regex.IsMatch(value, @"[\x00-\x1F\x7F]")) return false;
+        var parts = value.Split('\\', '/');
+        for (int i = DrivePath.IsMatch(value) ? 1 : 0; i < parts.Length; i++)
+        {
+            string part = parts[i];
+            if (part.Length == 0 || part == "." || part == "..") continue;
+            if (part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || part.EndsWith(".") ||
+                part.EndsWith(" ") || DeviceName.IsMatch(part)) return false;
+        }
+        return true;
+    }
+
+    private static bool AbsolutePath(string value)
+    {
+        return ValidPath(value) && DrivePath.IsMatch(value);
+    }
+
+    private static bool RelativePath(string value)
+    {
+        return ValidPath(value) && !Path.IsPathRooted(value);
+    }
+
+    private static string FullPath(string value)
+    {
+        try { return Path.GetFullPath(value); }
+        catch (ArgumentException) { throw new PreviewError(400, "Invalid path"); }
+        catch (NotSupportedException) { throw new PreviewError(400, "Invalid path"); }
+        catch (PathTooLongException) { throw new PreviewError(400, "Invalid path"); }
+    }
+
+    private static bool Within(string root, string candidate)
+    {
+        string prefix = root.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        return candidate.Equals(root, StringComparison.OrdinalIgnoreCase) || candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static FileAttributes InspectPath(string candidate, int missingStatus)
+    {
+        try
+        {
+            string current = Path.GetPathRoot(candidate);
+            FileAttributes result = File.GetAttributes(current);
+            foreach (string part in candidate.Substring(current.Length).Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, part);
+                result = File.GetAttributes(current);
+                if ((result & FileAttributes.ReparsePoint) != 0)
+                    throw new PreviewError(403, "Linked paths are not supported");
+            }
+            return result;
+        }
+        catch (FileNotFoundException) { throw new PreviewError(missingStatus, "File not found"); }
+        catch (DirectoryNotFoundException) { throw new PreviewError(missingStatus, "File not found"); }
+        catch (UnauthorizedAccessException) { throw new PreviewError(403, "File is unavailable"); }
+    }
+
+    private static FileInfo InspectFile(string candidate, string root, int missingStatus)
+    {
+        if (!Within(root, candidate)) throw new PreviewError(403, "Path is outside the preview root");
+        if ((InspectPath(candidate, missingStatus) & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+            throw new PreviewError(missingStatus, "File not found");
+        var info = new FileInfo(candidate);
+        if (!info.Exists) throw new PreviewError(missingStatus, "File not found");
+        return info;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        StringBuilder path, uint capacity, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        IntPtr creationTime, IntPtr lastAccess, out long lastWrite);
+
+    private static FileStream OpenChecked(string candidate, string root)
+    {
+        candidate = FullPath(candidate);
+        InspectFile(candidate, root, 404);
+        FileStream file = null;
+        try
+        {
+            file = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var final = new StringBuilder(32768);
+            uint length = GetFinalPathNameByHandle(file.SafeFileHandle, final, (uint)final.Capacity, 0);
+            if (length == 0 || length >= final.Capacity ||
+                !final.ToString().Equals(@"\\?\" + candidate, StringComparison.OrdinalIgnoreCase))
+                throw new PreviewError(403, "File changed while opening");
+            var result = file;
+            file = null;
+            return result;
+        }
+        catch (FileNotFoundException) { throw new PreviewError(404, "File not found"); }
+        catch (DirectoryNotFoundException) { throw new PreviewError(404, "File not found"); }
+        catch (UnauthorizedAccessException) { throw new PreviewError(403, "File is unavailable"); }
+        finally { if (file != null) file.Dispose(); }
+    }
+
+    private static void ServeFile(Response res, string path, string root, string type, string csp)
+    {
+        using (var file = OpenChecked(path, root)) res.File(file, type, csp);
+    }
+
+    private static void CheckSize(long length)
+    {
+        if (length > MaxDocument) throw new PreviewError(413, "Markdown file exceeds 10 MB");
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _listener.Stop();
+            foreach (var client in _clients) client.Close();
+        }
+    }
+}
+
+/// <summary>Built-in Windows CDP plugin host and hot-reload watcher.</summary>
 internal sealed class NativePluginHost
 {
     private readonly string _baseDir;
     private readonly int _port;
     private readonly string _expectedExePath;
     private readonly int _expectedPid;
+    private readonly int _previewPort;
+    private readonly bool _invalidPreviewPort;
     private readonly object _sessionsLock = new object();
     private readonly Dictionary<string, NativeTargetSession> _sessions = new Dictionary<string, NativeTargetSession>();
     private readonly SemaphoreSlim _syncGate = new SemaphoreSlim(1, 1);
@@ -994,13 +1773,16 @@ internal sealed class NativePluginHost
     private readonly string _logPath;
     private Timer _debounceTimer;
     private volatile bool _stopping;
+    private NativePreviewServer _preview;
 
-    public NativePluginHost(string baseDir, int port, string expectedExePath, int expectedPid)
+    public NativePluginHost(string baseDir, int port, string expectedExePath, int expectedPid, int previewPort, bool invalidPreviewPort)
     {
         _baseDir = baseDir;
         _port = port;
         _expectedExePath = expectedExePath;
         _expectedPid = expectedPid;
+        _previewPort = previewPort;
+        _invalidPreviewPort = invalidPreviewPort;
         _logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "t3code-plugin-launcher-host.log");
     }
 
@@ -1018,6 +1800,14 @@ internal sealed class NativePluginHost
             }
         }
         catch { }
+    }
+
+    private string BuildHostBridgeSnippet()
+    {
+        var preview = _preview;
+        if (preview == null) return "";
+        var bridge = new JavaScriptSerializer().Serialize(new { previewBaseUrl = preview.BaseUrl, token = preview.Token, version = 1 });
+        return "  window.__t3pmHostBridge = Object.freeze(" + bridge + ");";
     }
 
     private string BuildBundle()
@@ -1197,6 +1987,7 @@ internal sealed class NativePluginHost
             if (eligibleTargets.Count == 0) return 0;
 
             var source = BuildBundle();
+            var hostBridgeSnippet = BuildHostBridgeSnippet();
             int injected = 0;
 
             foreach (var target in eligibleTargets)
@@ -1228,11 +2019,11 @@ internal sealed class NativePluginHost
                     }
                 }
 
-                if (isNew || forceReapplyExisting)
+                if (isNew || forceReapplyExisting || session.NeedsReapply(target.Url, !string.IsNullOrEmpty(hostBridgeSnippet)))
                 {
                     try
                     {
-                        if (await session.ApplyBundleAsync(source, target.Title))
+                        if (await session.ApplyBundleAsync(source, target, hostBridgeSnippet))
                         {
                             injected++;
                             Log("Injected target " + target.Id + " (" + target.Url + ")");
@@ -1332,6 +2123,24 @@ internal sealed class NativePluginHost
             {
                 try { File.WriteAllText(_logPath, "", Encoding.UTF8); } catch { }
                 Log("Host started (baseDir=" + _baseDir + ", expectedExe=" + (_expectedExePath ?? "") + ")");
+                if (_invalidPreviewPort) Log("Invalid preview port. Using an ephemeral port.");
+                try { _preview = new NativePreviewServer(_baseDir, _previewPort); }
+                catch (SocketException ex)
+                {
+                    Log("Preview port " + _previewPort + " unavailable (" + ex.Message + "); retrying ephemeral port.");
+                    if (_previewPort != 0)
+                    {
+                        try { _preview = new NativePreviewServer(_baseDir, 0); }
+                        catch (SocketException retryEx)
+                        {
+                            Log("Markdown preview disabled; continuing with CDP plugins: " + retryEx.Message);
+                        }
+                    }
+                    else
+                    {
+                        Log("Markdown preview disabled; continuing with CDP plugins.");
+                    }
+                }
 
                 // Initial rapid attach window (up to 25 seconds, 80ms polling).
                 var deadline = DateTime.UtcNow.AddSeconds(25);
@@ -1410,6 +2219,7 @@ internal sealed class NativePluginHost
                     }
                 }
                 foreach (var w in _watchers) { try { w.Dispose(); } catch { } }
+                if (_preview != null) _preview.Dispose();
                 lock (_sessionsLock)
                 {
                     foreach (var s in _sessions.Values) { try { s.Dispose(); } catch { } }
@@ -1503,6 +2313,21 @@ internal static class Program
             return parsed;
         }
         return 9229;
+    }
+
+    private static int ResolvePreviewPort(Dictionary<string, object> config, out bool invalid)
+    {
+        string value = Environment.GetEnvironmentVariable("T3_PREVIEW_PORT");
+        object configured;
+        if (string.IsNullOrEmpty(value) && config != null && config.TryGetValue("previewPort", out configured) && configured != null)
+            value = Convert.ToString(configured, System.Globalization.CultureInfo.InvariantCulture);
+        invalid = false;
+        if (string.IsNullOrEmpty(value)) return 0;
+        int port;
+        if (Regex.IsMatch(value.Trim(), @"\A[0-9]+\z") && int.TryParse(value, out port) && port <= 65535)
+            return port;
+        invalid = true;
+        return 0;
     }
 
     private static int FindExistingT3CdpPort(int preferredPort, string expectedExePath)
@@ -1852,7 +2677,9 @@ internal static class Program
                 expectedExe = ResolveT3Executable(baseDir, hostCfg, out ignoredExeErr);
             }
 
-            var host = new NativePluginHost(baseDir, hostPort, expectedExe, cliExpectedPid);
+            bool invalidPreviewPort;
+            int previewPort = ResolvePreviewPort(hostCfg, out invalidPreviewPort);
+            var host = new NativePluginHost(baseDir, hostPort, expectedExe, cliExpectedPid, previewPort, invalidPreviewPort);
             Environment.ExitCode = host.Run();
             return;
         }

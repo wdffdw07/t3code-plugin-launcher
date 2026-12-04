@@ -13,10 +13,11 @@ if (-not $OutPath) {
   $OutPath = Join-Path $rootDir "T3 Plugin Launcher.exe"
 }
 
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$wpf = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
-$xaml = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Xaml.dll"
-$webExt = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Web.Extensions.dll"
+$frameworkDir = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
+$csc = Join-Path $frameworkDir "csc.exe"
+$wpf = Join-Path $frameworkDir "WPF"
+$xaml = Join-Path $frameworkDir "System.Xaml.dll"
+$webExt = Join-Path $frameworkDir "System.Web.Extensions.dll"
 
 if (-not (Test-Path $csc)) {
   Write-Error "Built-in .NET Framework C# compiler not found at: $csc"
@@ -25,6 +26,7 @@ if (-not (Test-Path $csc)) {
 
 $cscArgs = @(
   "/nologo",
+  "/langversion:5",
   "/target:winexe",
   "/utf8output",
   "/optimize+",

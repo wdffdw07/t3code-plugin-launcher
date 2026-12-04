@@ -15,6 +15,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -23,7 +24,7 @@ const rootDir = path.resolve(__dirname, "..");
 const exePath = path.resolve(process.argv[2] || path.join(rootDir, "T3 Plugin Launcher.exe"));
 const nodeHostPath = path.join(rootDir, "host", "host.mjs");
 
-function sendWsText(socket, text) {
+export function sendWsText(socket, text) {
   const data = Buffer.from(text, "utf8");
   let header;
   if (data.length < 126) {
@@ -42,7 +43,7 @@ function sendWsText(socket, text) {
   socket.write(Buffer.concat([header, data]));
 }
 
-function attachWsFrameParser(socket, onMessage) {
+export function attachWsFrameParser(socket, onMessage) {
   let buf = Buffer.alloc(0);
   socket.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
@@ -82,7 +83,7 @@ function attachWsFrameParser(socket, onMessage) {
   });
 }
 
-function completeWsHandshake(req, socket) {
+export function completeWsHandshake(req, socket) {
   const key = req.headers["sec-websocket-key"];
   const accept = crypto
     .createHash("sha1")
@@ -94,6 +95,29 @@ function completeWsHandshake(req, socket) {
       "Connection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
+}
+
+export function replyToCdpMetadata(socket, message, frame, contexts = [
+  { id: 1, origin: frame.securityOrigin, auxData: { frameId: frame.id, isDefault: true } },
+]) {
+  let result;
+  if (message.method === "Runtime.enable") {
+    for (const context of contexts) {
+      sendWsText(socket, JSON.stringify({ method: "Runtime.executionContextCreated", params: { context } }));
+    }
+    result = {};
+  } else if (message.method === "Page.getFrameTree") {
+    result = { frameTree: { frame } };
+  } else {
+    return false;
+  }
+  sendWsText(socket, JSON.stringify({ id: message.id, result }));
+  return true;
+}
+
+function mockMainFrame(targetId, url) {
+  const { protocol, host } = new URL(url);
+  return { id: targetId + "_FRAME", url, securityOrigin: protocol + "//" + host };
 }
 
 function runProcExpectExit(command, args, cwd, timeoutMs = 8000) {
@@ -153,7 +177,7 @@ async function testNativeUnrelatedElectronRejected() {
   try {
     const code = await runProcExpectExit(
       exePath,
-      ["--host", "--port", String(port), "--t3-exe", "C:\\NonExistent\\T3 Code (Beta).exe"],
+      ["--host", "--port", String(port), "--t3-exe", path.join(os.tmpdir(), `t3-missing-${process.pid}`, "T3 Code (Beta).exe")],
       path.dirname(exePath)
     );
     if (code !== 2) {
@@ -162,7 +186,7 @@ async function testNativeUnrelatedElectronRejected() {
     if (wsConnected) {
       throw new Error("Native host must not open WebSocket to unrelated Electron listener");
     }
-    console.log("[smoke-hosts] PASS 1/5: Native host rejected unrelated Electron listener (exit 2, 0 WS)");
+    console.log("[smoke-hosts] PASS 1/6: Native host rejected unrelated Electron listener (exit 2, 0 WS)");
   } finally {
     server.close();
   }
@@ -187,7 +211,7 @@ async function testNativeRedirectRejected() {
     if (code !== 2) {
       throw new Error(`Expected exit code 2 (PORT_CONFLICT) on HTTP 302 redirect, got ${code}`);
     }
-    console.log("[smoke-hosts] PASS 2/5: Native host rejected loopback HTTP 302 redirect (exit 2)");
+    console.log("[smoke-hosts] PASS 2/6: Native host rejected loopback HTTP 302 redirect (exit 2)");
   } finally {
     server.close();
   }
@@ -255,16 +279,9 @@ async function testNativeMixedTargetsAndNavigation() {
     completeWsHandshake(req, socket);
 
     attachWsFrameParser(socket, (msg) => {
-      const target = targetsState.find((t) => t.id === targetId) || { url: "", title: "" };
-      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
-        sendWsText(
-          socket,
-          JSON.stringify({
-            id: msg.id,
-            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
-          })
-        );
-      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+      const target = targetsState.find((t) => t.id === targetId);
+      if (replyToCdpMetadata(socket, msg, mockMainFrame(targetId, target.url))) return;
+      if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
         capturedSource = msg.params.source || "";
         sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `script_${targetId}` } }));
       } else if (msg.method === "Page.removeScriptToEvaluateOnNewDocument") {
@@ -290,11 +307,17 @@ async function testNativeMixedTargetsAndNavigation() {
     { cwd: path.dirname(exePath), stdio: "ignore" }
   );
 
-  const waitWithTimeout = (promise, label, ms = 7000) =>
-    Promise.race([
-      promise,
-      new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout waiting for ${label}`)), ms)),
-    ]);
+  const waitWithTimeout = async (promise, label, ms = 7000) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Timeout waiting for ${label}`)), ms); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   try {
     await waitWithTimeout(phase1Done, "Phase 1 (mixed target injection on real t3code://app/ scheme)");
@@ -325,7 +348,7 @@ async function testNativeMixedTargetsAndNavigation() {
       mainSocket,
       JSON.stringify({
         method: "Page.frameNavigated",
-        params: { frame: { id: "MAIN_FRAME", url: "http://127.0.0.1:5173/" } },
+        params: { frame: mockMainFrame("T3_MAIN", targetsState[0].url) },
       })
     );
     await waitWithTimeout(phase2Done, "Phase 2 (t3code://app -> unrelated localhost script removal)");
@@ -344,7 +367,7 @@ async function testNativeMixedTargetsAndNavigation() {
       throw new Error("Loopback target bundle must pin exact origin http://127.0.0.1:3773");
     }
     console.log(
-      `[smoke-hosts] PASS 3/5: Native host real t3code://app/ target, mixed target isolation, navigation cleanup & external->T3 attachment verified`
+      `[smoke-hosts] PASS 3/6: Native host real t3code://app/ target, mixed target isolation, navigation cleanup & external->T3 attachment verified`
     );
   } finally {
     try {
@@ -416,7 +439,7 @@ async function testNodeHostRejectsGenericElectron() {
     if (wsConnected) {
       throw new Error("Node host must not open WebSocket to generic non-T3 Electron endpoint");
     }
-    console.log("[smoke-hosts] PASS 4/5: Node host rejected generic Electron listener (0 WS)");
+    console.log("[smoke-hosts] PASS 4/6: Node host rejected generic Electron listener (0 WS)");
   } finally {
     server.close();
   }
@@ -474,16 +497,9 @@ async function testNodeHostMixedTargets() {
     completeWsHandshake(req, socket);
 
     attachWsFrameParser(socket, (msg) => {
-      const target = targets.find((t) => t.id === targetId) || { url: "", title: "" };
-      if (msg.method === "Runtime.evaluate" && msg.params.expression.includes("location.href")) {
-        sendWsText(
-          socket,
-          JSON.stringify({
-            id: msg.id,
-            result: { result: { value: JSON.stringify({ url: target.url, title: target.title }) } },
-          })
-        );
-      } else if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
+      const target = targets.find((t) => t.id === targetId);
+      if (replyToCdpMetadata(socket, msg, mockMainFrame(targetId, target.url))) return;
+      if (msg.method === "Page.addScriptToEvaluateOnNewDocument") {
         capturedSource = msg.params.source || "";
         sendWsText(socket, JSON.stringify({ id: msg.id, result: { identifier: `node_${targetId}` } }));
       } else if (msg.method === "Runtime.evaluate") {
@@ -517,7 +533,10 @@ async function testNodeHostMixedTargets() {
     ) {
       throw new Error("Node host t3code://app bundle missing protocol+host / top-frame runtime guard");
     }
-    console.log("[smoke-hosts] PASS 5/5: Node host real t3code://app/ target isolation & protocol+host guard verified");
+    if (capturedSource.includes("window.__t3pmHostBridge =")) {
+      throw new Error("One-shot Node host must exit without starting a preview listener");
+    }
+    console.log("[smoke-hosts] PASS 5/6: Node host real t3code://app/ target isolation, protocol+host guard & one-shot exit verified");
   } finally {
     for (const s of sockets) {
       try {
@@ -554,10 +573,12 @@ async function testHtmlSpaRejected() {
   }
 }
 
-await testNativeUnrelatedElectronRejected();
-await testNativeRedirectRejected();
-await testNativeMixedTargetsAndNavigation();
-await testNodeHostRejectsGenericElectron();
-await testNodeHostMixedTargets();
-await testHtmlSpaRejected();
-console.log("[smoke-hosts] ALL NATIVE & NODE CDP HOST SECURITY TESTS PASSED.");
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await testNativeUnrelatedElectronRejected();
+  await testNativeRedirectRejected();
+  await testNativeMixedTargetsAndNavigation();
+  await testNodeHostRejectsGenericElectron();
+  await testNodeHostMixedTargets();
+  await testHtmlSpaRejected();
+  console.log("[smoke-hosts] ALL NATIVE & NODE CDP HOST SECURITY TESTS PASSED.");
+}

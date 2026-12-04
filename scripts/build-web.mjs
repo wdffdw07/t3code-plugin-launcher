@@ -38,7 +38,7 @@ const webGuardedSource = `(() => {
     window.__t3CodePlusWebBooted = true;
 ${source
   .split("\n")
-  .map((line) => "    " + line)
+  .map((line) => line ? "    " + line : line)
   .join("\n")}
   }
   if (looksLikeT3Code()) {
@@ -69,7 +69,7 @@ const userscriptHeader = `// ==UserScript==
 // @name         T3 Code Plugin Launcher
 // @namespace    https://github.com/wdffdw07/t3code-plugin-launcher
 // @version      ${pkg.version}
-// @description  Plugin manager for T3 Code: highlight-to-Side-Chat Ask button and frosted launch animation.
+// @description  Plugin manager for T3 Code with Markdown browser previews, Side Chat Ask, and a frosted launch animation.
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*
 // @match        https://localhost:*/*

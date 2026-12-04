@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { startPreviewServer } from "./preview-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -40,6 +41,15 @@ function readConfigPort() {
     throw new Error(`Invalid t3-plugin-launcher.config.json: ${err.message}`);
   }
   return null;
+}
+
+function resolvePreviewPort() {
+  const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
+  const value = process.env.T3_PREVIEW_PORT || (config?.previewPort ?? 0);
+  if ((typeof value === "string" || typeof value === "number") &&
+      /^\d+$/.test(String(value).trim()) && Number(value) <= 65535) return Number(value);
+  console.error("[T3 Plugin Launcher] Invalid preview port. Using an ephemeral port.");
+  return 0;
 }
 
 function parseArgs(argv) {
@@ -188,6 +198,15 @@ function isEligiblePageUrl(rawUrl) {
   }
 }
 
+function isTrustedPreviewBridgeUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    return isT3CustomScheme(u.protocol) && u.host.toLowerCase() === "app";
+  } catch {
+    return false;
+  }
+}
+
 function isEligibleT3Target(title, rawUrl) {
   if (!isEligiblePageUrl(rawUrl)) return false;
   try {
@@ -244,15 +263,15 @@ function wrapWithPinnedOriginGuard(rawSource, pinnedOriginKey) {
   const pinnedJson = JSON.stringify(pinnedOriginKey);
   let check;
   if (pinnedOriginKey.startsWith("file:")) {
-    check = `if (String(location.protocol || "").toLowerCase() !== "file:" || !String(location.href || "").toLowerCase().startsWith(__pinnedOrigin)) return;`;
+    check = `if (window.location.protocol !== "file:" || !window.location.href.toLowerCase().startsWith(__pinnedOrigin)) return;`;
   } else if (
     pinnedOriginKey.startsWith("t3code://") ||
     pinnedOriginKey.startsWith("t3code-dev://") ||
     pinnedOriginKey.startsWith("app://")
   ) {
-    check = `if ((String(location.protocol || "").toLowerCase() + "//" + String(location.host || "").toLowerCase()) !== __pinnedOrigin) return;`;
+    check = `if (window.location.protocol + "//" + window.location.host !== __pinnedOrigin) return;`;
   } else {
-    check = `if (String(location.origin || "").toLowerCase() !== __pinnedOrigin) return;`;
+    check = `if (window.location.origin !== __pinnedOrigin) return;`;
   }
   return `(() => {\n  if (window.top !== window.self) return;\n  const __pinnedOrigin = ${pinnedJson};\n  ${check}\n${rawSource}\n})();\n`;
 }
@@ -311,7 +330,19 @@ class TargetSession {
     this.pending = new Map();
     this.newDocScriptId = null;
     this.pinnedOriginKey = "";
+    this.mainFrameId = "";
+    this.contexts = new Map();
+    this.contextRevision = 0;
+    this.appliedContextRevision = 0;
+    this.bridgeDelivered = false;
+    this.lastTargetUrl = "";
     this.closed = false;
+  }
+
+  needsReapply(target, hasBridge) {
+    const targetUrl = String(target.url || "");
+    return this.contextRevision !== this.appliedContextRevision ||
+      (hasBridge && !this.bridgeDelivered && this.lastTargetUrl !== targetUrl && isTrustedPreviewBridgeUrl(targetUrl));
   }
 
   connect() {
@@ -339,8 +370,26 @@ class TargetSession {
           } else if (msg.method === "Page.frameNavigated") {
             const frame = msg.params?.frame;
             if (frame && !frame.parentId) {
+              this.mainFrameId = frame.id;
+              this.contextRevision++;
               this.onMainFrameNavigated?.(this.target.id, String(frame.url || ""), this.pinnedOriginKey);
             }
+          } else if (msg.method === "Runtime.executionContextCreated") {
+            const context = msg.params?.context;
+            if (Number.isInteger(context?.id) && context.auxData?.isDefault === true) {
+              const frameId = context.auxData.frameId;
+              this.contexts.set(context.id, {
+                id: context.id, frameId, origin: context.origin, isDefault: true, uniqueId: context.uniqueId,
+              });
+              if (frameId === this.mainFrameId) this.contextRevision++;
+            }
+          } else if (msg.method === "Runtime.executionContextDestroyed") {
+            const id = msg.params?.executionContextId;
+            if (this.contexts.get(id)?.frameId === this.mainFrameId) this.contextRevision++;
+            this.contexts.delete(id);
+          } else if (msg.method === "Runtime.executionContextsCleared") {
+            this.contexts.clear();
+            this.contextRevision++;
           }
         } catch {
           // ignore non-JSON frames
@@ -351,6 +400,7 @@ class TargetSession {
         clearTimeout(openTimer);
         try {
           await this.send("Page.enable");
+          await this.send("Runtime.enable");
           resolve();
         } catch (err) {
           this.close();
@@ -403,47 +453,54 @@ class TargetSession {
     }
   }
 
-  async applyBundle(source, fallbackTitle = "") {
-    const probe = await this.send("Runtime.evaluate", {
-      expression: `JSON.stringify({ title: document.title || "", url: location.href || "" })`,
-      returnByValue: true,
-    });
-    let liveUrl = "";
-    let liveTitle = "";
-    try {
-      const parsed = JSON.parse(String(probe?.result?.value || "{}"));
-      liveUrl = String(parsed.url || "");
-      liveTitle = String(parsed.title || "");
-    } catch {
-      // ignore
-    }
-
-    const effectiveTitle = liveTitle || fallbackTitle;
+  async applyBundle(source, target, hostBridge = null) {
+    // Keep context events during this apply visible to the next sync.
+    this.appliedContextRevision = this.contextRevision;
+    const targetUrl = String(target.url || "");
+    this.lastTargetUrl = targetUrl;
+    const { frameTree } = await this.send("Page.getFrameTree");
+    const mainFrame = frameTree?.frame;
+    const liveUrl = mainFrame?.url;
     const pinnedOrigin = computePinnedOriginKey(liveUrl);
-    if (!pinnedOrigin || !isEligibleT3Target(effectiveTitle, liveUrl)) {
+    if (!mainFrame?.id || !pinnedOrigin || !isEligibleT3Target(target.title, liveUrl)) {
+      this.bridgeDelivered = false;
       this.pinnedOriginKey = "";
       await this.clearRegisteredScript();
       return false;
     }
 
+    this.mainFrameId = mainFrame.id;
     this.pinnedOriginKey = pinnedOrigin;
     const guardedSource = wrapWithPinnedOriginGuard(source, pinnedOrigin);
-
     await this.clearRegisteredScript();
 
+    // Future documents receive the bundle only. The bridge requires a verified live context.
     const added = await this.send("Page.addScriptToEvaluateOnNewDocument", { source: guardedSource });
     if (added?.identifier) {
       this.newDocScriptId = added.identifier;
     }
 
+    const mainContexts = [...this.contexts.values()].filter(({ frameId, isDefault }) => isDefault && frameId === mainFrame.id);
+    const context = mainContexts.length === 1 ? mainContexts[0] : null;
+    const hasUniqueContextId = typeof context?.uniqueId === "string" && context.uniqueId.length > 0;
+    const canSendBridge = hostBridge && hasUniqueContextId && context.origin === pinnedOrigin &&
+      isTrustedPreviewBridgeUrl(liveUrl) && isTrustedPreviewBridgeUrl(targetUrl) &&
+      computePinnedOriginKey(targetUrl) === pinnedOrigin &&
+      (!mainFrame.securityOrigin || mainFrame.securityOrigin === pinnedOrigin);
+    const expression = canSendBridge
+      ? wrapWithPinnedOriginGuard(`window.__t3pmHostBridge = Object.freeze(${JSON.stringify(hostBridge)});\n${source}`, pinnedOrigin)
+      : guardedSource;
     const evalRes = await this.send("Runtime.evaluate", {
-      expression: guardedSource,
+      expression,
+      // Chromium's unique ID cannot be recycled across processes during navigation.
+      ...(hasUniqueContextId ? { uniqueContextId: context.uniqueId } : context ? { contextId: context.id } : {}),
       awaitPromise: false,
       returnByValue: true,
     });
     if (evalRes?.exceptionDetails) {
       throw new Error(evalRes.exceptionDetails.text || "Runtime evaluation error");
     }
+    this.bridgeDelivered = Boolean(canSendBridge);
     return true;
   }
 
@@ -481,6 +538,8 @@ async function main() {
   let reloadTimer = null;
   let stopping = false;
   let syncChain = Promise.resolve();
+  let previewServer;
+  let hostBridge = null;
 
   const shutdown = (code = 0) => {
     if (stopping) return;
@@ -497,6 +556,7 @@ async function main() {
       s.close();
     }
     sessions.clear();
+    void previewServer?.close();
     releaseLock();
     if (code !== 0) process.exit(code);
   };
@@ -510,6 +570,32 @@ async function main() {
     process.exit(0);
   });
 
+  if (watch) {
+    const requestedPreviewPort = resolvePreviewPort();
+    try {
+      previewServer = await startPreviewServer({ rootDir, port: requestedPreviewPort });
+    } catch (err) {
+      console.warn(
+        `[T3 Plugin Launcher] Preview port ${requestedPreviewPort} unavailable (${err.message}); retrying ephemeral port.`
+      );
+      if (requestedPreviewPort !== 0) {
+        try {
+          previewServer = await startPreviewServer({ rootDir, port: 0 });
+        } catch (retryErr) {
+          console.error(
+            "[T3 Plugin Launcher] Markdown preview disabled; continuing with CDP plugins:",
+            retryErr.message
+          );
+        }
+      } else {
+        console.error("[T3 Plugin Launcher] Markdown preview disabled; continuing with CDP plugins:", err.message);
+      }
+    }
+    if (previewServer) {
+      hostBridge = { previewBaseUrl: previewServer.baseUrl, token: previewServer.token, version: 1 };
+    }
+  }
+
   const onMainFrameNavigated = (targetId, frameUrl, pinnedOriginKey) => {
     if (stopping) return;
     if (!pinnedOriginKey || !matchesPinnedOrigin(frameUrl, pinnedOriginKey)) {
@@ -519,11 +605,12 @@ async function main() {
         void session.clearRegisteredScript().finally(() => session.close());
       }
     } else {
-      void enqueueSync("Navigation check", false);
+      void enqueueSync("Navigation check", false).catch(() => {});
     }
   };
 
   const syncTargets = async (reason, forceReapplyExisting = false) => {
+    if (stopping) return 0;
     const { source, pluginNames } = buildBundle("desktop");
     // Validate bundle syntax before touching live sessions so a half-saved edit doesn't crash the host.
     new Function(source);
@@ -555,9 +642,9 @@ async function main() {
         }
       }
 
-      if (isNew || forceReapplyExisting) {
+      if (isNew || forceReapplyExisting || session.needsReapply(target, Boolean(hostBridge))) {
         try {
-          const ok = await session.applyBundle(source, target.title || "");
+          const ok = await session.applyBundle(source, target, hostBridge);
           if (ok) {
             injectedCount += 1;
           } else {
@@ -582,14 +669,11 @@ async function main() {
   };
 
   const enqueueSync = (reason, forceReapplyExisting = false) => {
-    syncChain = syncChain
-      .then(() => syncTargets(reason, forceReapplyExisting))
-      .catch((err) => {
-        if (err?.code === "PORT_CONFLICT") throw err;
-        console.error(`[T3 Plugin Launcher] ${reason} error:`, err.message || err);
-        return 0;
-      });
-    return syncChain;
+    const run = syncChain.then(() => syncTargets(reason, forceReapplyExisting));
+    syncChain = run.catch((err) => {
+      console.error(`[T3 Plugin Launcher] ${reason} error:`, err.message || err);
+    });
+    return run;
   };
 
   // Wait for T3 Code CDP endpoint and perform initial injection.
@@ -598,7 +682,7 @@ async function main() {
 
   while (!stopping && Date.now() < deadline) {
     try {
-      initialInjected = await syncTargets("Initial load", true);
+      initialInjected = await enqueueSync("Initial load", true);
       if (initialInjected > 0) break;
     } catch (err) {
       if (err?.code === "PORT_CONFLICT") {
@@ -633,7 +717,7 @@ async function main() {
     if (stopping) return;
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
-      void enqueueSync(`Hot reload (${changedFile || "plugins"})`, true);
+      void enqueueSync(`Hot reload (${changedFile || "plugins"})`, true).catch(() => {});
     }, 260);
   };
 

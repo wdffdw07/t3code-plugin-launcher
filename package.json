@@ -1,7 +1,7 @@
 {
   "name": "t3code-plugin-launcher",
-  "version": "1.1.2",
-  "description": "Plugin launcher & manager for T3 Code: highlight-to-Side-Chat Ask button and frosted launch animation, with a zero-Node Windows installer.",
+  "version": "1.2.0",
+  "description": "Plugin launcher for T3 Code with Markdown browser previews, Side Chat Ask, and a zero-Node Windows installer.",
   "license": "MIT",
   "private": false,
   "engines": {
@@ -12,7 +12,8 @@
     "build:web": "node scripts/build-web.mjs",
     "build:launcher": "powershell -NoProfile -ExecutionPolicy Bypass -File ./launcher/build-launcher.ps1",
     "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File ./installer/build-installer.ps1",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "test:md": "node scripts/test-md-preview.mjs"
   },
   "keywords": [
     "t3code",
