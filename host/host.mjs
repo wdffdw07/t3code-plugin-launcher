@@ -169,9 +169,15 @@ function isSafeLoopbackWsUrl(wsUrl, expectedPort) {
   }
 }
 
+function isT3CustomScheme(protocol) {
+  const p = String(protocol || "").toLowerCase();
+  return p === "t3code:" || p === "t3code-dev:";
+}
+
 function isEligiblePageUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || ""));
+    if (isT3CustomScheme(u.protocol)) return u.host.toLowerCase() === "app";
     if (u.protocol === "file:" || u.protocol === "app:") return true;
     if (u.protocol === "http:" || u.protocol === "https:") {
       return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
@@ -184,6 +190,14 @@ function isEligiblePageUrl(rawUrl) {
 
 function isEligibleT3Target(title, rawUrl) {
   if (!isEligiblePageUrl(rawUrl)) return false;
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (isT3CustomScheme(u.protocol)) {
+      return u.host.toLowerCase() === "app";
+    }
+  } catch {
+    return false;
+  }
   const safeTitle = String(title || "");
   const safeUrl = String(rawUrl || "");
   if (/t3\s*code/i.test(safeTitle)) return true;
@@ -198,8 +212,9 @@ function computePinnedOriginKey(rawUrl) {
       if (!isEligiblePageUrl(rawUrl)) return "";
       return u.origin.toLowerCase();
     }
-    if (u.protocol === "app:") {
-      return `app://${u.host.toLowerCase()}`;
+    if (isT3CustomScheme(u.protocol) || u.protocol === "app:") {
+      if (!u.host) return "";
+      return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}`;
     }
     if (u.protocol === "file:") {
       const clean = u.href.split(/[?#]/)[0];
@@ -230,7 +245,11 @@ function wrapWithPinnedOriginGuard(rawSource, pinnedOriginKey) {
   let check;
   if (pinnedOriginKey.startsWith("file:")) {
     check = `if (String(location.protocol || "").toLowerCase() !== "file:" || !String(location.href || "").toLowerCase().startsWith(__pinnedOrigin)) return;`;
-  } else if (pinnedOriginKey.startsWith("app://")) {
+  } else if (
+    pinnedOriginKey.startsWith("t3code://") ||
+    pinnedOriginKey.startsWith("t3code-dev://") ||
+    pinnedOriginKey.startsWith("app://")
+  ) {
     check = `if ((String(location.protocol || "").toLowerCase() + "//" + String(location.host || "").toLowerCase()) !== __pinnedOrigin) return;`;
   } else {
     check = `if (String(location.origin || "").toLowerCase() !== __pinnedOrigin) return;`;

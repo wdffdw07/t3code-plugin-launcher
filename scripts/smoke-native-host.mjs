@@ -195,7 +195,8 @@ async function testNativeMixedTargetsAndNavigation() {
   let capturedSource = "";
 
   let targetsState = [
-    { id: "T3_MAIN", title: "T3 Code (Beta)", url: "http://127.0.0.1:3773/" },
+    { id: "T3_MAIN", title: "My Active Thread", url: "t3code://app/threads/abc123" },
+    { id: "T3_PAIR", title: "Pair Helper", url: "t3code://pair/abc" },
     { id: "EXT_DOCS", title: "External Docs", url: "https://example.com/docs" },
     { id: "OTHER_LOCAL", title: "Vite Dev Server", url: "http://127.0.0.1:5173/" },
     { id: "OTHER_APP", title: "Other Electron App", url: "app://other-app/" },
@@ -282,8 +283,9 @@ async function testNativeMixedTargetsAndNavigation() {
     ]);
 
   try {
-    await waitWithTimeout(phase1Done, "Phase 1 (mixed target injection)");
+    await waitWithTimeout(phase1Done, "Phase 1 (mixed target injection on real t3code://app/ scheme)");
     if (
+      connectedTargetIds.has("T3_PAIR") ||
       connectedTargetIds.has("EXT_DOCS") ||
       connectedTargetIds.has("OTHER_LOCAL") ||
       connectedTargetIds.has("OTHER_APP") ||
@@ -291,11 +293,18 @@ async function testNativeMixedTargetsAndNavigation() {
     ) {
       throw new Error(`Native host attached to ineligible targets: ${JSON.stringify([...connectedTargetIds])}`);
     }
-    if (!capturedSource.includes("window.top !== window.self") || !capturedSource.includes('"http://127.0.0.1:3773"')) {
-      throw new Error("Injected bundle is missing pinned-origin / top-frame runtime guard");
+    // Verify emitted bundle is valid JS and guards t3code://app using protocol+host
+    new Function(capturedSource);
+    if (
+      !capturedSource.includes("window.top !== window.self") ||
+      !capturedSource.includes("location.protocol") ||
+      !capturedSource.includes("location.host") ||
+      !capturedSource.includes('"t3code://app"')
+    ) {
+      throw new Error("Injected t3code://app bundle is missing pinned protocol+host / top-frame runtime guard");
     }
 
-    // Phase 2: Eligible T3 page navigates to ANOTHER LOCALHOST app (http://127.0.0.1:5173/)
+    // Phase 2: Eligible t3code://app/ page navigates to ANOTHER LOCALHOST app (http://127.0.0.1:5173/)
     targetsState[0] = { id: "T3_MAIN", title: "Other Local Dev App", url: "http://127.0.0.1:5173/" };
     const mainSocket = socketsByTarget.get("T3_MAIN");
     sendWsText(
@@ -305,22 +314,23 @@ async function testNativeMixedTargetsAndNavigation() {
         params: { frame: { id: "MAIN_FRAME", url: "http://127.0.0.1:5173/" } },
       })
     );
-    await waitWithTimeout(phase2Done, "Phase 2 (eligible -> unrelated localhost script removal)");
+    await waitWithTimeout(phase2Done, "Phase 2 (t3code://app -> unrelated localhost script removal)");
     if (removedScriptCount < 1) {
       throw new Error("Expected Page.removeScriptToEvaluateOnNewDocument after navigating to unrelated localhost origin");
     }
 
-    // Phase 3: External -> Eligible navigation on NAV_TAB (using app://t3code/ to also verify custom-scheme guard!)
-    targetsState[4] = { id: "NAV_TAB", title: "T3 Code (Beta)", url: "app://t3code/index.html" };
-    await waitWithTimeout(phase3Done, "Phase 3 (external -> eligible app://t3code injection)");
+    // Phase 3: External -> Eligible navigation on NAV_TAB (using http://127.0.0.1:3773/ T3 Code page)
+    targetsState[5] = { id: "NAV_TAB", title: "T3 Code (Beta)", url: "http://127.0.0.1:3773/chat" };
+    await waitWithTimeout(phase3Done, "Phase 3 (external -> eligible loopback T3 injection)");
     if ((injectedByTarget.get("NAV_TAB") || 0) < 1) {
-      throw new Error("Expected NAV_TAB to be injected after navigating from external to eligible app://t3code URL");
+      throw new Error("Expected NAV_TAB to be injected after navigating from external to eligible loopback T3 URL");
     }
-    if (!capturedSource.includes("location.protocol") || !capturedSource.includes("location.host") || !capturedSource.includes('"app://t3code"')) {
-      throw new Error("app:// target bundle must guard using protocol+host rather than location.origin");
+    new Function(capturedSource);
+    if (!capturedSource.includes('"http://127.0.0.1:3773"')) {
+      throw new Error("Loopback target bundle must pin exact origin http://127.0.0.1:3773");
     }
     console.log(
-      `[smoke-hosts] PASS 3/5: Native host mixed targets, pinned origin ("http://127.0.0.1:3773"), T3->other-localhost cleanup & external->T3 attachment verified`
+      `[smoke-hosts] PASS 3/5: Native host real t3code://app/ target, mixed target isolation, navigation cleanup & external->T3 attachment verified`
     );
   } finally {
     try {
@@ -398,7 +408,8 @@ async function testNodeHostMixedTargets() {
   let capturedSource = "";
 
   const targets = [
-    { id: "T3_MAIN", title: "T3 Code (Beta)", url: "app://t3code/index.html" },
+    { id: "T3_MAIN", title: "My Active Thread", url: "t3code://app/threads/xyz" },
+    { id: "T3_PAIR", title: "Pair Helper", url: "t3code://pair/xyz" },
     { id: "OTHER_LOCAL", title: "Vite Dev Server", url: "http://127.0.0.1:5173/" },
     { id: "OTHER_APP", title: "Other Electron App", url: "app://other-app/" },
     { id: "EXT_PAGE", title: "External", url: "https://example.com/" },
@@ -469,15 +480,16 @@ async function testNodeHostMixedTargets() {
     if (connectedIds.size !== 1 || !connectedIds.has("T3_MAIN")) {
       throw new Error(`Node host connected to unexpected targets: ${JSON.stringify([...connectedIds])}`);
     }
+    new Function(capturedSource);
     if (
       !capturedSource.includes("window.top !== window.self") ||
       !capturedSource.includes("location.protocol") ||
       !capturedSource.includes("location.host") ||
-      !capturedSource.includes('"app://t3code"')
+      !capturedSource.includes('"t3code://app"')
     ) {
-      throw new Error("Node host app:// bundle missing protocol+host / top-frame runtime guard");
+      throw new Error("Node host t3code://app bundle missing protocol+host / top-frame runtime guard");
     }
-    console.log("[smoke-hosts] PASS 5/5: Node host mixed target isolation & pinned-origin guard verified");
+    console.log("[smoke-hosts] PASS 5/5: Node host real t3code://app/ target isolation & protocol+host guard verified");
   } finally {
     for (const s of sockets) {
       try {

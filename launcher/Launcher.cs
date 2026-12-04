@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -344,6 +345,117 @@ internal static class TcpListenerInspector
         }
     }
 
+    public static List<int> GetListeningPortsForExecutable(string expectedExePath)
+    {
+        var ports = new List<int>();
+        string fullExpected = null;
+        if (!string.IsNullOrEmpty(expectedExePath))
+        {
+            try { fullExpected = System.IO.Path.GetFullPath(expectedExePath); } catch { }
+        }
+
+        int bufferSize = 0;
+        uint ret = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if ((ret != ERROR_INSUFFICIENT_BUFFER && ret != 0) || bufferSize <= 0) return ports;
+
+        IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if (ret != 0) return ports;
+
+            int numEntries = Marshal.ReadInt32(buffer);
+            IntPtr rowPtr = new IntPtr(buffer.ToInt64() + 4);
+            int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+
+            for (int i = 0; i < numEntries; i++)
+            {
+                var row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                var ip = new IPAddress(row.localAddr);
+                if (!IPAddress.IsLoopback(ip) && !ip.Equals(IPAddress.Any)) continue;
+
+                int pid = unchecked((int)row.owningPid);
+                var imagePath = TryGetProcessImagePath(pid);
+                if (string.IsNullOrEmpty(imagePath)) continue;
+
+                bool matches = false;
+                if (!string.IsNullOrEmpty(fullExpected))
+                {
+                    try { matches = string.Equals(System.IO.Path.GetFullPath(imagePath), fullExpected, StringComparison.OrdinalIgnoreCase); }
+                    catch { }
+                }
+                else
+                {
+                    var fileName = System.IO.Path.GetFileName(imagePath);
+                    matches = string.Equals(fileName, "T3 Code (Beta).exe", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(fileName, "T3 Code.exe", StringComparison.OrdinalIgnoreCase);
+                }
+
+                if (matches)
+                {
+                    int localPort = ((int)(row.localPort & 0xFF) << 8) | (int)((row.localPort >> 8) & 0xFF);
+                    if (localPort > 0 && !ports.Contains(localPort)) ports.Add(localPort);
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+
+        return ports;
+    }
+
+    public static bool IsPortBindableOnLoopback(int port)
+    {
+        if (GetListeningPidsOnIpv4Port(port).Count > 0) return false;
+        TcpListener probe = null;
+        try
+        {
+            probe = new TcpListener(IPAddress.Loopback, port);
+            probe.Server.ExclusiveAddressUse = true;
+            probe.Start();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (probe != null)
+            {
+                try { probe.Stop(); } catch { }
+            }
+        }
+    }
+
+    public static int FindFreeLoopbackPort(int preferredPort)
+    {
+        int start = Math.Max(1024, Math.Min(65000, preferredPort));
+        for (int p = start; p < start + 60; p++)
+        {
+            if (IsPortBindableOnLoopback(p)) return p;
+        }
+        // Fallback to OS-assigned ephemeral loopback port if the entire preferred range is busy.
+        TcpListener ephem = null;
+        try
+        {
+            ephem = new TcpListener(IPAddress.Loopback, 0);
+            ephem.Start();
+            return ((IPEndPoint)ephem.LocalEndpoint).Port;
+        }
+        finally
+        {
+            if (ephem != null)
+            {
+                try { ephem.Stop(); } catch { }
+            }
+        }
+    }
+
     public static ListenerOwnership CheckListenerOwnership(int port, string expectedExePath, int expectedPid)
     {
         var pids = GetListeningPidsOnIpv4Port(port);
@@ -395,12 +507,19 @@ internal static class TcpListenerInspector
 
 internal static class TargetEligibility
 {
+    public static bool IsT3CustomScheme(string scheme)
+    {
+        return string.Equals(scheme, "t3code", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(scheme, "t3code-dev", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static bool IsEligiblePageUrl(string url)
     {
         if (string.IsNullOrEmpty(url)) return false;
         Uri u;
         if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
         var scheme = u.Scheme.ToLowerInvariant();
+        if (IsT3CustomScheme(scheme)) return string.Equals(u.Host, "app", StringComparison.OrdinalIgnoreCase);
         if (scheme == "file" || scheme == "app") return true;
         if (scheme == "http" || scheme == "https")
         {
@@ -412,6 +531,13 @@ internal static class TargetEligibility
     public static bool IsEligibleT3Target(string title, string url)
     {
         if (!IsEligiblePageUrl(url)) return false;
+
+        Uri u;
+        if (Uri.TryCreate(url, UriKind.Absolute, out u) && IsT3CustomScheme(u.Scheme))
+        {
+            // T3 Code Desktop serves its renderer under `t3code://app/` (`t3code-dev://app/`).
+            return string.Equals(u.Host, "app", StringComparison.OrdinalIgnoreCase);
+        }
 
         var safeTitle = title ?? "";
         var safeUrl = url ?? "";
@@ -434,9 +560,10 @@ internal static class TargetEligibility
             // Match JS `location.origin` exact casing/format (`scheme://host` or `scheme://host:port`)
             return scheme + "://" + (u.IsDefaultPort ? u.Host.ToLowerInvariant() : (u.Host.ToLowerInvariant() + ":" + u.Port));
         }
-        if (scheme == "app")
+        if (IsT3CustomScheme(scheme) || scheme == "app")
         {
-            return "app://" + u.Authority.ToLowerInvariant();
+            if (string.IsNullOrEmpty(u.Authority)) return "";
+            return scheme + "://" + u.Authority.ToLowerInvariant();
         }
         if (scheme == "file")
         {
@@ -474,7 +601,9 @@ internal static class TargetEligibility
         {
             sb.AppendLine("  if (String(location.protocol || '').toLowerCase() !== 'file:' || !String(location.href || '').toLowerCase().startsWith(__pinnedOrigin)) return;");
         }
-        else if (pinnedOriginKey.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
+        else if (pinnedOriginKey.StartsWith("t3code://", StringComparison.OrdinalIgnoreCase) ||
+                 pinnedOriginKey.StartsWith("t3code-dev://", StringComparison.OrdinalIgnoreCase) ||
+                 pinnedOriginKey.StartsWith("app://", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("  if ((String(location.protocol || '').toLowerCase() + '//' + String(location.host || '').toLowerCase()) !== __pinnedOrigin) return;");
         }
@@ -842,6 +971,8 @@ internal sealed class NativePluginHost
     private readonly SemaphoreSlim _syncGate = new SemaphoreSlim(1, 1);
     private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
     private readonly object _debounceLock = new object();
+    private readonly object _logLock = new object();
+    private readonly string _logPath;
     private Timer _debounceTimer;
     private volatile bool _stopping;
 
@@ -851,6 +982,23 @@ internal sealed class NativePluginHost
         _port = port;
         _expectedExePath = expectedExePath;
         _expectedPid = expectedPid;
+        _logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "t3code-plugin-launcher-host.log");
+    }
+
+    private void Log(string message)
+    {
+        try
+        {
+            lock (_logLock)
+            {
+                File.AppendAllText(
+                    _logPath,
+                    DateTime.Now.ToString("HH:mm:ss.fff") + " [port=" + _port + "] " + message + Environment.NewLine,
+                    Encoding.UTF8
+                );
+            }
+        }
+        catch { }
     }
 
     private string BuildBundle()
@@ -912,7 +1060,9 @@ internal sealed class NativePluginHost
         var browser = verObj != null && verObj.ContainsKey("Browser") ? Convert.ToString(verObj["Browser"]) : "";
         bool looksElectron = ua.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
                              ua.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                             browser.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0;
+                             ua.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             browser.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             browser.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0;
         if (!looksElectron)
         {
             portConflict = true;
@@ -1065,16 +1215,19 @@ internal sealed class NativePluginHost
                         if (await session.ApplyBundleAsync(source, target.Title))
                         {
                             injected++;
+                            Log("Injected target " + target.Id + " (" + target.Url + ")");
                         }
                         else
                         {
                             // Never cache a skipped/ineligible session so external->eligible navigation attaches later.
+                            Log("Skipped ineligible live target " + target.Id + " (" + target.Url + ")");
                             lock (_sessionsLock) { _sessions.Remove(target.Id); }
                             session.Dispose();
                         }
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        Log("Inject error on target " + target.Id + ": " + ex.Message);
                         lock (_sessionsLock) { _sessions.Remove(target.Id); }
                         session.Dispose();
                     }
@@ -1157,6 +1310,9 @@ internal sealed class NativePluginHost
 
             try
             {
+                try { File.WriteAllText(_logPath, "", Encoding.UTF8); } catch { }
+                Log("Host started (baseDir=" + _baseDir + ", expectedExe=" + (_expectedExePath ?? "") + ")");
+
                 // Initial rapid attach window (up to 25 seconds, 80ms polling).
                 var deadline = DateTime.UtcNow.AddSeconds(25);
                 bool everReachedEndpoint = false;
@@ -1170,13 +1326,21 @@ internal sealed class NativePluginHost
                     }
                     catch (InvalidOperationException ex)
                     {
-                        if (ex.Message == "PORT_CONFLICT") return 2;
+                        if (ex.Message == "PORT_CONFLICT")
+                        {
+                            Log("Exiting with PORT_CONFLICT (2)");
+                            return 2;
+                        }
                     }
                     catch { }
                     Thread.Sleep(80);
                 }
 
-                if (!everReachedEndpoint) return 1;
+                if (!everReachedEndpoint)
+                {
+                    Log("Timed out waiting for T3 Code CDP endpoint (exit 1)");
+                    return 1;
+                }
 
                 SetupWatchers();
 
@@ -1290,8 +1454,9 @@ internal static class Program
         }
     }
 
-    private static int ResolvePort(Dictionary<string, object> config, out string portError)
+    private static int ResolvePort(Dictionary<string, object> config, out bool isExplicit, out string portError)
     {
+        isExplicit = false;
         portError = null;
         var envPort = Environment.GetEnvironmentVariable("T3_PLUGIN_PORT");
         if (string.IsNullOrEmpty(envPort)) envPort = Environment.GetEnvironmentVariable("T3_PLUS_PORT");
@@ -1303,6 +1468,7 @@ internal static class Program
                 portError = "环境变量 T3_PLUGIN_PORT 无效（应为 1–65535 的整数）：" + envPort;
                 return -1;
             }
+            isExplicit = true;
             return parsed;
         }
         if (config != null && config.ContainsKey("port") && config["port"] != null)
@@ -1313,9 +1479,30 @@ internal static class Program
                 portError = "t3-plugin-launcher.config.json 中的 port 无效（应为 1–65535 的整数）。";
                 return -1;
             }
+            isExplicit = true;
             return parsed;
         }
         return 9229;
+    }
+
+    private static int FindExistingT3CdpPort(int preferredPort, string expectedExePath)
+    {
+        // Query the TCP table directly for every port owned by the running T3 Code executable
+        // so both preferred-range and OS-assigned ephemeral fallback ports are discovered instantaneously.
+        var ownedPorts = TcpListenerInspector.GetListeningPortsForExecutable(expectedExePath);
+        if (ownedPorts.Contains(preferredPort) && ProbeCdpEndpoint(preferredPort, expectedExePath) == EndpointProbeResult.T3Ready)
+        {
+            return preferredPort;
+        }
+        foreach (int p in ownedPorts)
+        {
+            if (p == preferredPort) continue;
+            if (ProbeCdpEndpoint(p, expectedExePath) == EndpointProbeResult.T3Ready)
+            {
+                return p;
+            }
+        }
+        return -1;
     }
 
     private static string ResolveT3Executable(string baseDir, Dictionary<string, object> config, out string exeError)
@@ -1374,7 +1561,8 @@ internal static class Program
         {
             var body = TargetEligibility.FetchLoopbackJson("http://127.0.0.1:" + port + "/json/version", 700);
             bool looksElectron = body.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 body.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0;
+                                 body.IndexOf("T3 Code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 body.IndexOf("T3Code", StringComparison.OrdinalIgnoreCase) >= 0;
             return looksElectron ? EndpointProbeResult.T3Ready : EndpointProbeResult.PortConflict;
         }
         catch
@@ -1467,20 +1655,51 @@ internal static class Program
 
     private static bool CloseTargetProcessesSafely(string targetExePath)
     {
-        var targets = FindRunningTargetProcesses(targetExePath);
+        // Step 1: Gracefully close GUI main window(s) first so Electron tears down its own subprocesses & sockets cleanly.
+        var initial = FindRunningTargetProcesses(targetExePath);
         try
         {
-            foreach (var p in targets)
+            bool signaledWindow = false;
+            foreach (var p in initial)
+            {
+                try
+                {
+                    if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero)
+                    {
+                        if (p.CloseMainWindow()) signaledWindow = true;
+                    }
+                }
+                catch { }
+            }
+            if (signaledWindow)
+            {
+                for (int i = 0; i < 15; i++)
+                {
+                    var check = FindRunningTargetProcesses(targetExePath);
+                    int count = check.Count;
+                    DisposeProcessList(check);
+                    if (count == 0) return true;
+                    Thread.Sleep(200);
+                }
+            }
+        }
+        finally
+        {
+            DisposeProcessList(initial);
+        }
+
+        // Step 2: Force-close any remaining processes that stayed in the tray or hung.
+        var stragglers = FindRunningTargetProcesses(targetExePath);
+        try
+        {
+            foreach (var p in stragglers)
             {
                 try
                 {
                     if (!p.HasExited)
                     {
-                        if (!p.CloseMainWindow() || !p.WaitForExit(2500))
-                        {
-                            p.Kill();
-                            p.WaitForExit(2000);
-                        }
+                        p.Kill();
+                        p.WaitForExit(2000);
                     }
                 }
                 catch { }
@@ -1488,7 +1707,7 @@ internal static class Program
         }
         finally
         {
-            DisposeProcessList(targets);
+            DisposeProcessList(stragglers);
         }
 
         for (int i = 0; i < 12; i++)
@@ -1583,8 +1802,9 @@ internal static class Program
         {
             string ignoredCfgErr;
             var hostCfg = LoadConfig(baseDir, out ignoredCfgErr);
+            bool ignoredExplicit;
             string ignoredPortErr;
-            int hostPort = (cliPort >= 1 && cliPort <= 65535) ? cliPort : ResolvePort(hostCfg, out ignoredPortErr);
+            int hostPort = (cliPort >= 1 && cliPort <= 65535) ? cliPort : ResolvePort(hostCfg, out ignoredExplicit, out ignoredPortErr);
             if (hostPort < 1 || hostPort > 65535) hostPort = 9229;
 
             string expectedExe = cliT3Exe;
@@ -1609,15 +1829,17 @@ internal static class Program
             return;
         }
 
+        bool isExplicitPort;
         string portErr;
-        var port = ResolvePort(config, out portErr);
+        var preferredPort = ResolvePort(config, out isExplicitPort, out portErr);
         if (portErr != null)
         {
             ShowError(portErr);
             return;
         }
 
-        using (var launchMutex = new Mutex(false, "Local\\T3PluginLauncher_" + port))
+        var mutexName = isExplicitPort ? ("Local\\T3PluginLauncher_" + preferredPort) : "Local\\T3PluginLauncher_Auto";
+        using (var launchMutex = new Mutex(false, mutexName))
         {
             bool acquired = false;
             try
@@ -1647,11 +1869,32 @@ internal static class Program
                     return;
                 }
 
-                var probe = ProbeCdpEndpoint(port, t3ExePath);
-                if (probe == EndpointProbeResult.PortConflict)
+                int port = preferredPort;
+                EndpointProbeResult probe;
+                if (isExplicitPort)
                 {
-                    ShowError("端口 " + port + " 已被其他程序（非 T3 Code）占用。\n请在 t3-plugin-launcher.config.json 或环境变量 T3_PLUGIN_PORT 中更换一个空闲端口。");
-                    return;
+                    probe = ProbeCdpEndpoint(port, t3ExePath);
+                    if (probe == EndpointProbeResult.PortConflict)
+                    {
+                        ShowError("端口 " + port + " 已被其他程序（非 T3 Code）占用。\n请在 t3-plugin-launcher.config.json 或环境变量 T3_PLUGIN_PORT 中更换一个空闲端口。");
+                        return;
+                    }
+                }
+                else
+                {
+                    // Auto mode: attach to an existing CDP-enabled T3 Code if found in 9229..9244;
+                    // otherwise pick a genuinely free loopback port (immune to zombie or busy port 9229!).
+                    int existingPort = FindExistingT3CdpPort(preferredPort, t3ExePath);
+                    if (existingPort > 0)
+                    {
+                        port = existingPort;
+                        probe = EndpointProbeResult.T3Ready;
+                    }
+                    else
+                    {
+                        probe = EndpointProbeResult.NotListening;
+                        port = TcpListenerInspector.FindFreeLoopbackPort(preferredPort);
+                    }
                 }
 
                 var logoPath = System.IO.Path.Combine(baseDir, "assets", "icon.png");
@@ -1672,7 +1915,8 @@ internal static class Program
                             MessageBox.Show("未能完全关闭原版 T3 Code，请手动退出托盘图标后再试。", "T3 Plugin Launcher", MessageBoxButton.OK, MessageBoxImage.Warning);
                             return;
                         }
-                        LaunchBuiltInHostAndT3(baseDir, t3ExePath, port, false);
+                        int launchPort = isExplicitPort ? port : TcpListenerInspector.FindFreeLoopbackPort(preferredPort);
+                        LaunchBuiltInHostAndT3(baseDir, t3ExePath, launchPort, false);
                     }));
                     return;
                 }

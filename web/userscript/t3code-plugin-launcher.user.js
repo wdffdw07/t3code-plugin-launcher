@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         T3 Code Plugin Launcher
 // @namespace    https://github.com/wdffdw07/t3code-plugin-launcher
-// @version      1.1.0
+// @version      1.1.1
 // @description  Plugin manager for T3 Code: highlight-to-Side-Chat Ask button and frosted launch animation.
 // @match        http://localhost:*/*
 // @match        http://127.0.0.1:*/*

@@ -20,7 +20,7 @@ using Microsoft.Win32;
 internal static class SetupConfig
 {
     public const string AppName = "T3 Code Plugin Launcher";
-    public const string AppVersion = "1.1.0";
+    public const string AppVersion = "1.1.1";
     public const string Publisher = "wdffdw07";
     public const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\T3CodePluginLauncher";
     public const string ShortcutName = "T3 Plugin Launcher.lnk";
